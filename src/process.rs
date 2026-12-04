@@ -68,7 +68,7 @@ pub struct DiskInfo {
     pub free: u64,
     pub total: u64,
     /// SMART 健康状態 (取得できた場合)
-    #[serde(skip)]
+    #[serde(default)]
     pub smart: Option<Arc<SmartInfo>>,
 }
 

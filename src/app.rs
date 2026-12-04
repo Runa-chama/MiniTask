@@ -992,6 +992,14 @@ impl MiniTaskApp {
 
     /// 指定ディスクの SMART をキャッシュ無視で再取得し、表示データに反映する。
     fn refresh_smart(&mut self, id: &str) {
+        // リモート表示中は相手の SMART をスナップショットで受け取り、
+        // 最新スナップショットを要求するだけにする。
+        if !self.remote_source.is_empty() {
+            if let Some(client) = &self.remote_client {
+                client.refresh_now();
+            }
+            return;
+        }
         let _ = self
             .collector
             .cmd_tx
@@ -1614,7 +1622,7 @@ impl eframe::App for MiniTaskApp {
             }
         }
         while let Ok(msg) = self.collector.smart_rx.try_recv() {
-            // リモート表示中は相手の SMART を送っていないため、ローカル値だけ更新する。
+            // リモート表示中は相手の SMART を受け取るため、ローカル値だけ更新する。
             if self.remote_source.is_empty() {
                 if let Some(disk) = self.load.disks.iter_mut().find(|d| d.id == msg.id) {
                     disk.smart = Some(msg.info);
@@ -3311,13 +3319,7 @@ impl MiniTaskApp {
                                                     );
                                                 }
                                                 if ui
-                                                    .add_enabled(
-                                                        self.remote_source.is_empty(),
-                                                        egui::Button::new("SMART 詳細..."),
-                                                    )
-                                                    .on_disabled_hover_text(
-                                                        "リモート表示中は SMART 詳細を開けません",
-                                                    )
+                                                    .add(egui::Button::new("SMART 詳細..."))
                                                     .clicked()
                                                 {
                                                     smart_open = Some(id.clone());
@@ -3594,10 +3596,8 @@ impl MiniTaskApp {
                         }
                         if let Some(id) = smart_open {
                             // 開いた瞬間の最新 SMART を取得してから表示する
-                            if self.remote_source.is_empty() {
-                                self.refresh_smart(&id);
-                                self.smart_dialog_disk = Some(id);
-                            }
+                            self.refresh_smart(&id);
+                            self.smart_dialog_disk = Some(id);
                         }
                         content_h = ui.min_rect().height();
                     });

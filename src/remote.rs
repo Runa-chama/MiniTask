@@ -637,6 +637,12 @@ fn finite(value: &mut f32) {
     }
 }
 
+fn finite64(value: &mut f64) {
+    if !value.is_finite() {
+        *value = 0.0;
+    }
+}
+
 /// serde_json は NaN / 無限大を往復できないため、公開前に 0 へ丸める。
 fn sanitize_load(load: &mut SysLoad) {
     finite(&mut load.cpu);
@@ -655,6 +661,15 @@ fn sanitize_load(load: &mut SysLoad) {
     for disk in &mut load.disks {
         finite(&mut disk.active_pct);
         finite(&mut disk.response_ms);
+        if let Some(smart) = disk.smart.as_mut() {
+            let smart = std::sync::Arc::make_mut(smart);
+            if let Some(value) = &mut smart.total_reads_gb {
+                finite64(value);
+            }
+            if let Some(value) = &mut smart.total_writes_gb {
+                finite64(value);
+            }
+        }
     }
     for gpu in &mut load.gpus {
         finite(&mut gpu.usage);
@@ -1285,6 +1300,60 @@ mod tests {
         assert_eq!(envelope.load.disks.len(), 1);
         assert_eq!(envelope.load.disks[0].label, "ディスク 0");
         assert!(envelope.load.disks[0].smart.is_none());
+    }
+
+    #[test]
+    fn smart_roundtrip() {
+        use crate::smart::{SmartAttribute, SmartInfo, SmartStatus};
+
+        let mut load = sample_load();
+        load.disks[0].smart = Some(Arc::new(SmartInfo {
+            available: true,
+            model: "SAMSUNG SSD".to_owned(),
+            serial: "S12345".to_owned(),
+            firmware: "1.0".to_owned(),
+            interface: "NVMe".to_owned(),
+            health_pct: Some(97),
+            temperature_c: Some(42),
+            status: SmartStatus::Good,
+            power_on_hours: Some(1234),
+            power_cycles: Some(56),
+            total_reads_gb: Some(1234.5),
+            total_writes_gb: Some(6789.0),
+            attributes: vec![SmartAttribute {
+                id: 5,
+                name: "Reallocated".to_owned(),
+                current: 100,
+                worst: 100,
+                threshold: 10,
+                raw: 0,
+                raw_text: "0".to_owned(),
+            }],
+            extra: vec![("Media".to_owned(), "SSD".to_owned())],
+        }));
+        let response = PerfResponse {
+            protocol: PROTOCOL,
+            app_version: "0.0.0",
+            host: "TEST-PC",
+            seq: 1,
+            age_ms: 0,
+            interval_ms: 1000,
+            load: &load,
+        };
+        let bytes = serde_json::to_vec(&response).expect("encode");
+        let envelope: PerfEnvelope = serde_json::from_slice(&bytes).expect("decode");
+        let smart = envelope.load.disks[0].smart.as_ref().expect("smart");
+        assert!(smart.available);
+        assert_eq!(smart.model, "SAMSUNG SSD");
+        assert_eq!(smart.serial, "S12345");
+        assert_eq!(smart.health_pct, Some(97));
+        assert_eq!(smart.temperature_c, Some(42));
+        assert_eq!(smart.status, SmartStatus::Good);
+        assert_eq!(smart.power_on_hours, Some(1234));
+        assert_eq!(smart.total_writes_gb, Some(6789.0));
+        assert_eq!(smart.attributes.len(), 1);
+        assert_eq!(smart.attributes[0].id, 5);
+        assert_eq!(smart.extra[0].0, "Media");
     }
 
     #[test]

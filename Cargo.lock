@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "minitask"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "eframe",
  "egui",

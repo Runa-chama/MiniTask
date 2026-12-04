@@ -3,6 +3,8 @@
 //! \\\\.\\PhysicalDriveN に対して複数の IOCTL を順に試し、
 //! 最初に成功した経路の情報を返す (NVMe → ATA SMART → SAT → PREDICT_FAILURE)。
 
+use serde::{Deserialize, Serialize};
+
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, BusTypeAta, BusTypeNvme, BusTypeSata, BusTypeUsb, FILE_ATTRIBUTE_NORMAL,
@@ -30,7 +32,7 @@ fn smart_log(msg: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SmartStatus {
     Good,
     Caution,
@@ -50,7 +52,8 @@ impl SmartStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartAttribute {
     pub id: u8,
     pub name: String,
@@ -61,7 +64,8 @@ pub struct SmartAttribute {
     pub raw_text: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartInfo {
     pub available: bool,
     pub model: String,
