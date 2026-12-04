@@ -543,6 +543,30 @@ pub fn is_main_window_visible() -> bool {
     visible
 }
 
+/// メインウィンドウが画面に表示されているか (最小化・トレイ格納は false)。
+pub fn is_main_window_open() -> bool {
+    unsafe extern "system" fn proc(hwnd: Handle, open: isize) -> i32 {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let mut title = vec![0u16; (len + 1) as usize];
+                GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+                let text = String::from_utf16_lossy(&title);
+                if text.trim_end_matches('\0') == "MiniTask" {
+                    *(open as *mut bool) = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+                    return 0;
+                }
+            }
+            1
+        }
+    }
+    let mut open = false;
+    unsafe {
+        EnumWindows(Some(proc), &mut open as *mut bool as isize);
+    }
+    open
+}
+
 /// ワーキングセットを縮小する。ページはスタンバイへ移るだけで、
 /// 必要になれば自動的に戻るため動作への影響はない。
 pub fn trim_working_set() {

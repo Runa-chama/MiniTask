@@ -562,6 +562,11 @@ pub struct MiniTaskApp {
     remote_targets: Vec<RemoteTarget>,
     /// 設定画面で変更された公開設定を、閉じたあとに反映する
     remote_host_dirty: bool,
+    /// リモート同期を実行してよいか (ウィンドウ表示中 かつ パフォーマンスタブ)
+    remote_active: Arc<AtomicBool>,
+    /// ウィンドウが最小化/トレイ格納されていないか
+    window_open: bool,
+    last_window_check: Instant,
     /// 表示中の接続先名 (空 = この PC)
     remote_source: String,
     remote_client: Option<RemoteClient>,
@@ -682,14 +687,21 @@ impl MiniTaskApp {
         let minimize_flag = Arc::new(AtomicBool::new(
             settings.minimize_to_tray && settings.tray_icon,
         ));
+        let remote_active = Arc::new(AtomicBool::new(false));
         {
             let flag = Arc::clone(&minimize_flag);
+            let active = Arc::clone(&remote_active);
             std::thread::Builder::new()
                 .name("minitask-minimize-watch".to_owned())
                 .stack_size(512 * 1024)
                 .spawn(move || {
                     loop {
                         std::thread::sleep(Duration::from_millis(250));
+                        // 最小化・トレイ格納中はリモート同期を止める
+                        // (egui の update が止まっても検知できるようにここで行う)。
+                        if !integration::is_main_window_open() {
+                            active.store(false, Ordering::Relaxed);
+                        }
                         if flag.load(Ordering::Relaxed) && integration::try_hide_minimized_window()
                         {
                             // トレイ格納中はワーキングセットを縮小しておく
@@ -946,6 +958,9 @@ impl MiniTaskApp {
             remote_token: settings.remote_token.clone(),
             remote_targets: settings.remote_targets.clone(),
             remote_host_dirty: false,
+            remote_active: Arc::clone(&remote_active),
+            window_open: !(settings.start_in_tray && settings.tray_icon),
+            last_window_check: Instant::now() - Duration::from_secs(1),
             remote_source: String::new(),
             remote_client: None,
             remote_last_seq: 0,
@@ -960,6 +975,9 @@ impl MiniTaskApp {
             remote_task_tx,
             remote_task_rx,
         };
+        // 起動時に表示されているパフォーマンスタブなら同期を許可する。
+        app.remote_active
+            .store(app.window_open && app.tab == Tab::Performance, Ordering::Relaxed);
         // 前回の表示先が残っていれば自動接続する。
         if !settings.remote_last_target.is_empty()
             && app
@@ -1000,7 +1018,13 @@ impl MiniTaskApp {
             self.load = self.local_load.clone();
             self.normalize_selection();
         } else if let Some(target) = self.remote_targets.iter().find(|t| t.name == name).cloned() {
-            let client = RemoteClient::start(ctx.clone(), target, self.interval, self.paused);
+            let client = RemoteClient::start(
+                ctx.clone(),
+                target,
+                self.interval,
+                self.paused,
+                Arc::clone(&self.remote_active),
+            );
             self.remote_sent_interval = self.interval;
             self.remote_sent_paused = self.paused;
             self.remote_client = Some(client);
@@ -1450,6 +1474,9 @@ impl eframe::App for MiniTaskApp {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     crate::tray::TrayMsg::Open => {
+                        // 表示に戻ったらリモート同期を再開する。
+                        self.window_open = true;
+                        self.last_window_check = Instant::now();
                         if integration::is_main_window_visible() {
                             // 既に可視ならクローク復帰を行わず前面化だけ行う (1フレームちらつき防止)
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1523,6 +1550,8 @@ impl eframe::App for MiniTaskApp {
         if self.start_in_tray_pending && self.tray_icon && self.tray_handle.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.start_in_tray_pending = false;
+            self.window_open = false;
+            self.remote_active.store(false, Ordering::Relaxed);
             integration::trim_working_set();
         }
         // 閉じるボタンでトレイに格納 (明示的な終了要求時は通す)
@@ -1537,6 +1566,8 @@ impl eframe::App for MiniTaskApp {
             // 生Win32 でも隠して確実にトレイ格納する。
             integration::hide_main_window();
             integration::trim_working_set();
+            self.window_open = false;
+            self.remote_active.store(false, Ordering::Relaxed);
         }
         if self.exit_requested {
             // 非表示中の Close が無視されるケースに備えて再送する
@@ -1588,6 +1619,17 @@ impl eframe::App for MiniTaskApp {
                 if let Some(disk) = self.load.disks.iter_mut().find(|d| d.id == msg.id) {
                     disk.smart = Some(msg.info);
                 }
+            }
+        }
+        // ウィンドウが表示中 かつ パフォーマンスタブのときだけリモート同期を行う。
+        if self.last_window_check.elapsed() >= Duration::from_millis(500) {
+            self.last_window_check = Instant::now();
+            self.window_open = integration::is_main_window_open();
+        }
+        let should_sync = self.window_open && self.tab == Tab::Performance;
+        if self.remote_active.swap(should_sync, Ordering::Relaxed) != should_sync && should_sync {
+            if let Some(client) = &self.remote_client {
+                client.refresh_now();
             }
         }
         // リモートの受信結果を反映 (seq が進んだときだけ)
@@ -4628,6 +4670,7 @@ impl MiniTaskApp {
                                 target,
                                 self.interval,
                                 self.paused,
+                                Arc::clone(&self.remote_active),
                             );
                             self.remote_sent_interval = self.interval;
                             self.remote_sent_paused = self.paused;

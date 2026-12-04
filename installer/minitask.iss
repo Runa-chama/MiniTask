@@ -1,9 +1,9 @@
-﻿; MiniTask セットアップ (Inno Setup 6)
+; MiniTask セットアップ (Inno Setup 6)
 ; 管理者権限で動作するアプリのため、Program Files 配下にインストールする。
 
 #define MyAppName "MiniTask"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.19"
+  #define MyAppVersion "0.3.20"
 #endif
 #define MyAppExeName "minitask.exe"
 #define MyIFEOKey "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe"

@@ -1258,12 +1258,13 @@ dependencies = [
 
 [[package]]
 name = "minitask"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "eframe",
  "egui",
  "egui_extras",
  "image",
+ "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
  "sysinfo",

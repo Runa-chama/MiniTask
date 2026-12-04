@@ -26,8 +26,8 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
-const SERVER_STACK: usize = 256 * 1024;
-const CLIENT_STACK: usize = 256 * 1024;
+const SERVER_STACK: usize = 1024 * 1024;
+const CLIENT_STACK: usize = 512 * 1024;
 
 /// 設定に保存する接続先。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,13 +433,30 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<HostShared>) {
     let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/");
 
     let mut auth = "";
+    let mut if_none_match = "";
+    let mut accept_encoding = "";
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
-            if key.trim().eq_ignore_ascii_case("authorization") {
-                auth = value.trim();
+            let key = key.trim();
+            let value = value.trim();
+            if key.eq_ignore_ascii_case("authorization") {
+                auth = value;
+            } else if key.eq_ignore_ascii_case("if-none-match") {
+                if_none_match = value;
+            } else if key.eq_ignore_ascii_case("accept-encoding") {
+                accept_encoding = value;
             }
         }
     }
+    // 閲覧側が対応している場合だけ deflate で圧縮する。
+    let accept_deflate = accept_encoding.split(',').any(|value| {
+        value
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("deflate")
+    });
 
     if method != "GET" {
         write_response(
@@ -485,7 +502,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<HostShared>) {
                 host: shared.hostname().to_owned(),
                 interval_ms,
             };
-            send_json(&mut stream, "200 OK", &info);
+            send_json(&mut stream, "200 OK", &info, false, "");
         }
         "/api/v1/perf" => {
             let Some((seq, captured, interval_ms, load)) = shared.snapshot() else {
@@ -497,6 +514,22 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<HostShared>) {
                 );
                 return;
             };
+            // 同じ seq なら本文を送らず 304 を返す (通信量の削減)。
+            let etag = format!("\"{seq}\"");
+            if !if_none_match.is_empty()
+                && (if_none_match == etag
+                    || if_none_match == format!("W/{etag}")
+                    || if_none_match == seq.to_string())
+            {
+                write_response_with(
+                    &mut stream,
+                    "304 Not Modified",
+                    b"",
+                    "application/json",
+                    &format!("ETag: {etag}\r\n"),
+                );
+                return;
+            }
             let age_ms = captured.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let response = PerfResponse {
                 protocol: PROTOCOL,
@@ -507,7 +540,13 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<HostShared>) {
                 interval_ms,
                 load: load.as_ref(),
             };
-            send_json(&mut stream, "200 OK", &response);
+            send_json(
+                &mut stream,
+                "200 OK",
+                &response,
+                accept_deflate,
+                &format!("ETag: {etag}\r\n"),
+            );
         }
         _ => {
             write_response(
@@ -520,9 +559,31 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<HostShared>) {
     }
 }
 
-fn send_json<T: Serialize>(stream: &mut TcpStream, status: &str, value: &T) {
+fn send_json<T: Serialize>(
+    stream: &mut TcpStream,
+    status: &str,
+    value: &T,
+    compress: bool,
+    extra: &str,
+) {
     match serde_json::to_vec(value) {
-        Ok(body) => write_response(stream, status, &body, "application/json; charset=utf-8"),
+        Ok(body) => {
+            if compress {
+                let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&body, 6);
+                // 圧縮して小さくなる場合だけ使う。
+                if compressed.len() < body.len() {
+                    write_response_with(
+                        stream,
+                        status,
+                        &compressed,
+                        "application/json; charset=utf-8",
+                        &format!("{extra}Content-Encoding: deflate\r\n"),
+                    );
+                    return;
+                }
+            }
+            write_response_with(stream, status, &body, "application/json; charset=utf-8", extra);
+        }
         Err(_) => write_response(
             stream,
             "500 Internal Server Error",
@@ -533,8 +594,18 @@ fn send_json<T: Serialize>(stream: &mut TcpStream, status: &str, value: &T) {
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, body: &[u8], content_type: &str) {
+    write_response_with(stream, status, body, content_type, "");
+}
+
+fn write_response_with(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &[u8],
+    content_type: &str,
+    extra: &str,
+) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -735,6 +806,15 @@ impl ClientState {
         next
     }
 
+    /// 304 (内容に変更なし) を受けたときの状態。受信済みデータはそのまま保持する。
+    fn with_not_modified(&self, rtt_ms: u64) -> Self {
+        let mut next = self.clone();
+        next.phase = RemotePhase::Connected;
+        next.rtt_ms = rtt_ms;
+        next.error = None;
+        next
+    }
+
     /// 相手側で更新が止まっていると推定できる経過時間 (ミリ秒)。
     pub fn effective_age_ms(&self) -> u64 {
         self.server_age_ms
@@ -760,7 +840,13 @@ pub struct RemoteClient {
 }
 
 impl RemoteClient {
-    pub fn start(ctx: egui::Context, target: RemoteTarget, interval: f32, paused: bool) -> Self {
+    pub fn start(
+        ctx: egui::Context,
+        target: RemoteTarget,
+        interval: f32,
+        paused: bool,
+        active: Arc<AtomicBool>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(Arc::new(ClientState::connecting(&target))));
         let shared = Arc::clone(&state);
@@ -769,7 +855,7 @@ impl RemoteClient {
             .name("minitask-remote-client".to_owned())
             .stack_size(CLIENT_STACK)
             .spawn(move || {
-                run_client(ctx, worker_target, cmd_rx, shared, interval, paused);
+                run_client(ctx, worker_target, cmd_rx, shared, interval, paused, active);
             })
             .expect("remote client thread");
         Self {
@@ -818,6 +904,15 @@ fn publish_state(slot: &Mutex<Arc<ClientState>>, state: &ClientState) {
     *slot.lock().unwrap() = Arc::new(state.clone());
 }
 
+fn poll_delay(local: Duration, host_interval_ms: u32) -> Duration {
+    // 相手は interval_ms ごとにしか更新しないため、それより細かく問い合わせない。
+    if host_interval_ms >= 200 {
+        local.max(Duration::from_millis(host_interval_ms as u64))
+    } else {
+        local
+    }
+}
+
 fn run_client(
     ctx: egui::Context,
     target: RemoteTarget,
@@ -825,18 +920,28 @@ fn run_client(
     state: Arc<Mutex<Arc<ClientState>>>,
     mut interval: f32,
     mut paused: bool,
+    active: Arc<AtomicBool>,
 ) {
     let mut interval_dur = Duration::from_secs_f32(interval.max(0.2));
     let mut next_fetch = Instant::now();
     let mut failures = 0u32;
     let mut current = ClientState::connecting(&target);
+    let mut was_active = false;
     publish_state(&state, &current);
 
     loop {
-        if !paused && Instant::now() >= next_fetch {
+        let active_now = active.load(Ordering::Relaxed);
+        if active_now && !was_active {
+            // ウィンドウ/パフォーマンスタブに戻ったら待たずに取得する。
+            next_fetch = Instant::now();
+            failures = 0;
+        }
+        was_active = active_now;
+
+        if active_now && !paused && Instant::now() >= next_fetch {
             let started = Instant::now();
-            match fetch_perf(&target) {
-                Ok(envelope) => {
+            match fetch_perf(&target, current.seq) {
+                Ok(PerfFetch::Modified(envelope)) => {
                     if envelope.protocol != PROTOCOL {
                         current = current.with_error(format!(
                             "プロトコルが一致しません（相手 {} / 自分 {}）。お互いの MiniTask を更新してください。",
@@ -846,6 +951,7 @@ fn run_client(
                         next_fetch = Instant::now() + backoff(failures);
                     } else {
                         let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let host_interval = envelope.interval_ms;
                         current = ClientState {
                             phase: RemotePhase::Connected,
                             host: if envelope.host.is_empty() {
@@ -863,8 +969,15 @@ fn run_client(
                             error: None,
                         };
                         failures = 0;
-                        next_fetch = Instant::now() + interval_dur;
+                        next_fetch = Instant::now() + poll_delay(interval_dur, host_interval);
                     }
+                }
+                Ok(PerfFetch::NotModified) => {
+                    let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    let host_interval = current.interval_ms;
+                    current = current.with_not_modified(rtt_ms);
+                    failures = 0;
+                    next_fetch = Instant::now() + poll_delay(interval_dur, host_interval);
                 }
                 Err(e) => {
                     current = current.with_error(e);
@@ -876,7 +989,10 @@ fn run_client(
             ctx.request_repaint();
         }
 
-        let wait = if paused {
+        let wait = if !active_now {
+            // ウィンドウが閉じている/見えていない間は同期しない。
+            Duration::from_millis(500)
+        } else if paused {
             Duration::from_secs(3600)
         } else {
             next_fetch
@@ -905,11 +1021,20 @@ fn run_client(
     }
 }
 
-fn fetch_perf(target: &RemoteTarget) -> Result<PerfEnvelope, String> {
-    let (status, body) = http_get(target, "/api/v1/perf")?;
-    match status {
-        200 => serde_json::from_slice::<PerfEnvelope>(&body)
+#[derive(Debug)]
+enum PerfFetch {
+    Modified(PerfEnvelope),
+    NotModified,
+}
+
+fn fetch_perf(target: &RemoteTarget, last_seq: u64) -> Result<PerfFetch, String> {
+    let etag = (last_seq > 0).then_some(last_seq);
+    let response = http_get(target, "/api/v1/perf", etag)?;
+    match response.status {
+        200 => serde_json::from_slice::<PerfEnvelope>(&response.body)
+            .map(PerfFetch::Modified)
             .map_err(|e| format!("相手の応答を解析できません: {e}")),
+        304 => Ok(PerfFetch::NotModified),
         401 => Err("トークンが違います。相手 PC のトークンを確認してください。".to_owned()),
         404 => {
             Err("相手がリモート閲覧に対応していません（MiniTask の更新が必要です）。".to_owned())
@@ -922,10 +1047,10 @@ fn fetch_perf(target: &RemoteTarget) -> Result<PerfEnvelope, String> {
 /// 接続テスト用。成功時は情報と往復時間 (ms) を返す。
 pub fn ping(target: &RemoteTarget) -> Result<(RemoteInfo, u64), String> {
     let started = Instant::now();
-    let (status, body) = http_get(target, "/api/v1/ping")?;
-    match status {
+    let response = http_get(target, "/api/v1/ping", None)?;
+    match response.status {
         200 => {
-            let info = serde_json::from_slice::<RemoteInfo>(&body)
+            let info = serde_json::from_slice::<RemoteInfo>(&response.body)
                 .map_err(|e| format!("相手の応答を解析できません: {e}"))?;
             let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             Ok((info, rtt_ms))
@@ -937,7 +1062,18 @@ pub fn ping(target: &RemoteTarget) -> Result<(RemoteInfo, u64), String> {
     }
 }
 
-fn http_get(target: &RemoteTarget, path: &str) -> Result<(u16, Vec<u8>), String> {
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+    #[allow(dead_code)]
+    compressed: bool,
+}
+
+fn http_get(
+    target: &RemoteTarget,
+    path: &str,
+    etag: Option<u64>,
+) -> Result<HttpResponse, String> {
     let addrs = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|e| format!("ホスト名を解決できません: {e}"))?;
@@ -964,11 +1100,15 @@ fn http_get(target: &RemoteTarget, path: &str) -> Result<(u16, Vec<u8>), String>
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nAccept-Encoding: deflate\r\nConnection: close\r\n",
         target.host_header(),
         target.token
     );
+    if let Some(seq) = etag {
+        request.push_str(&format!("If-None-Match: \"{seq}\"\r\n"));
+    }
+    request.push_str("\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("送信できません: {e}"))?;
@@ -1000,7 +1140,30 @@ fn http_get(target: &RemoteTarget, path: &str) -> Result<(u16, Vec<u8>), String>
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .ok_or_else(|| "相手の応答が不正です".to_owned())?;
-    Ok((code, response[head_end + 4..].to_vec()))
+    let mut encoding = "";
+    for line in head.split("\r\n").skip(1) {
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("content-encoding") {
+                encoding = value.trim();
+            }
+        }
+    }
+    let raw = &response[head_end + 4..];
+    let compressed = encoding.eq_ignore_ascii_case("deflate");
+    let body = if compressed {
+        miniz_oxide::inflate::decompress_to_vec_zlib(raw)
+            .map_err(|e| format!("応答を展開できません: {e}"))?
+    } else {
+        raw.to_vec()
+    };
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err("相手の応答が大きすぎます".to_owned());
+    }
+    Ok(HttpResponse {
+        status: code,
+        body,
+        compressed,
+    })
 }
 
 #[cfg(test)]
@@ -1075,8 +1238,19 @@ mod tests {
     #[test]
     fn server_rejects_unknown_path() {
         let (_host, target) = start_host("test-token");
-        let (status, _) = http_get(&target, "/api/v1/nope").expect("request");
-        assert_eq!(status, 404);
+        let response = http_get(&target, "/api/v1/nope", None).expect("request");
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn poll_delay_respects_host_interval() {
+        let local = Duration::from_millis(500);
+        assert_eq!(poll_delay(local, 0), local);
+        assert_eq!(poll_delay(local, 1000), Duration::from_millis(1000));
+        assert_eq!(
+            poll_delay(Duration::from_millis(2000), 1000),
+            Duration::from_millis(2000)
+        );
     }
 
     #[test]
@@ -1118,9 +1292,26 @@ mod tests {
         let token = "test-token";
         let (_host, target) = start_host(token);
 
-        let envelope = fetch_perf(&target).expect("fetch");
+        let envelope = match fetch_perf(&target, 0).expect("fetch") {
+            PerfFetch::Modified(envelope) => envelope,
+            PerfFetch::NotModified => panic!("first fetch must return data"),
+        };
         assert_eq!(envelope.load.cpu, 12.5);
         assert!(!envelope.host.is_empty());
+
+        // 同じ seq を送ると本文なしの 304 が返る。
+        let cached = http_get(&target, "/api/v1/perf", Some(envelope.seq)).expect("304");
+        assert_eq!(cached.status, 304);
+        assert!(cached.body.is_empty());
+        assert!(matches!(
+            fetch_perf(&target, envelope.seq),
+            Ok(PerfFetch::NotModified)
+        ));
+
+        // 圧縮された応答でも JSON として読める。
+        let fresh = http_get(&target, "/api/v1/perf", None).expect("fresh");
+        let parsed: PerfEnvelope = serde_json::from_slice(&fresh.body).expect("parse");
+        assert_eq!(parsed.seq, envelope.seq);
 
         let (info, _) = ping(&target).expect("ping");
         assert_eq!(info.protocol, PROTOCOL);
@@ -1130,6 +1321,6 @@ mod tests {
             token: "wrong-token".to_owned(),
             ..target.clone()
         };
-        assert!(fetch_perf(&wrong).unwrap_err().contains("トークン"));
+        assert!(fetch_perf(&wrong, 0).unwrap_err().contains("トークン"));
     }
 }
