@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{
-    mpsc::{self, Receiver, Sender},
     Arc, Mutex,
+    mpsc::{self, Receiver, Sender},
 };
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,9 @@ use crate::icon::{self, IconCache};
 use crate::integration;
 use crate::net::NetSession;
 use crate::process::{self, FastMetrics, ProcCollector, ProcRow, SysLoad};
+use crate::remote::{
+    HostConfig, HostController, HostShared, RemoteClient, RemoteInfo, RemotePhase, RemoteTarget,
+};
 use crate::settings::AppSettings;
 use crate::startup::{self, StartupEntry};
 use crate::util::{self, HISTORY_LEN, Palette};
@@ -54,12 +57,7 @@ enum CpuGraphMode {
 }
 
 /// デバイス履歴に 1 サンプル追加。alpha < 1 のとき EMA 平滑化を行う。
-fn push_device_hist(
-    hists: &mut Vec<(String, VecDeque<f32>)>,
-    id: &str,
-    value: f32,
-    alpha: f32,
-) {
+fn push_device_hist(hists: &mut Vec<(String, VecDeque<f32>)>, id: &str, value: f32, alpha: f32) {
     let hist = match hists.iter_mut().find(|(k, _)| k == id) {
         Some((_, h)) => h,
         None => {
@@ -152,7 +150,10 @@ impl ColumnKind {
     }
 
     fn is_numeric(self) -> bool {
-        !matches!(self, Self::Name | Self::Status | Self::User | Self::Exe | Self::Cmd)
+        !matches!(
+            self,
+            Self::Name | Self::Status | Self::User | Self::Exe | Self::Cmd
+        )
     }
 
     fn spec(self) -> Column {
@@ -188,7 +189,11 @@ impl ColumnKind {
                 ui.label(RichText::new(&row.status).size(12.0).color(color));
             }
             Self::Pid => util::num_cell(ui, row.pid.to_string(), None),
-            Self::Cpu => util::num_cell(ui, format!("{:.1}%", row.cpu), util::cpu_color(row.cpu, pal)),
+            Self::Cpu => util::num_cell(
+                ui,
+                format!("{:.1}%", row.cpu),
+                util::cpu_color(row.cpu, pal),
+            ),
             Self::Mem => util::num_cell(ui, util::fmt_bytes(row.mem), None),
             Self::NetRecv => util::num_cell(
                 ui,
@@ -204,14 +209,22 @@ impl ColumnKind {
             Self::IoWrite => util::num_cell(ui, util::fmt_rate(row.io_write), None),
             Self::Gpu => util::num_cell(
                 ui,
-                if row.gpu > 0.0 { format!("{:.1}%", row.gpu) } else { "—".to_owned() },
+                if row.gpu > 0.0 {
+                    format!("{:.1}%", row.gpu)
+                } else {
+                    "—".to_owned()
+                },
                 util::cpu_color(row.gpu, pal),
             ),
             Self::User => {
                 ui.label(&row.user);
             }
             Self::Start => {
-                ui.label(RichText::new(util::fmt_time(row.start_time)).monospace().size(12.0));
+                ui.label(
+                    RichText::new(util::fmt_time(row.start_time))
+                        .monospace()
+                        .size(12.0),
+                );
             }
             Self::Exe => {
                 ui.label(RichText::new(&row.exe).size(12.0));
@@ -262,6 +275,7 @@ fn spawn_collector_worker(
     interval: f32,
     paused: bool,
     animating: bool,
+    host_shared: Arc<HostShared>,
 ) -> CollectorWorker {
     let (cmd_tx, cmd_rx) = mpsc::channel::<CollectorCmd>();
     let snapshot = Arc::new(Mutex::new(None::<CollectorMsg>));
@@ -279,6 +293,7 @@ fn spawn_collector_worker(
                 interval,
                 paused,
                 animating,
+                host_shared,
             )
         })
         .expect("collector thread");
@@ -297,6 +312,7 @@ fn collector_worker_loop(
     mut interval: f32,
     mut paused: bool,
     mut animating: bool,
+    host_shared: Arc<HostShared>,
 ) {
     let mut collector = match ProcCollector::new() {
         Ok(c) => c,
@@ -307,6 +323,7 @@ fn collector_worker_loop(
     };
 
     let (rows, load) = collector.refresh();
+    host_shared.publish(&load, interval);
     publish_snapshot(&snapshot, CollectorMsg::Refresh { rows, load });
     ctx.request_repaint();
 
@@ -317,11 +334,10 @@ fn collector_worker_loop(
         let timeout = if paused {
             Duration::from_secs(3600)
         } else {
-            let refresh_due = Duration::from_secs_f32(interval.max(0.2))
-                .saturating_sub(last_refresh.elapsed());
+            let refresh_due =
+                Duration::from_secs_f32(interval.max(0.2)).saturating_sub(last_refresh.elapsed());
             if animating {
-                let fast_due =
-                    Duration::from_millis(250).saturating_sub(last_hist_tick.elapsed());
+                let fast_due = Duration::from_millis(250).saturating_sub(last_hist_tick.elapsed());
                 refresh_due.min(fast_due)
             } else {
                 refresh_due
@@ -348,10 +364,7 @@ fn collector_worker_loop(
                         CollectorCmd::RefreshNow => do_refresh = true,
                         CollectorCmd::RefreshSmart(id) => {
                             if let Some(info) = collector.refresh_smart(&id) {
-                                if smart_tx
-                                    .send(CollectorSmartMsg { id, info })
-                                    .is_err()
-                                {
+                                if smart_tx.send(CollectorSmartMsg { id, info }).is_err() {
                                     return;
                                 }
                                 ctx.request_repaint();
@@ -362,6 +375,7 @@ fn collector_worker_loop(
                 if do_refresh {
                     let (rows, load) = collector.refresh();
                     last_refresh = Instant::now();
+                    host_shared.publish(&load, interval);
                     publish_snapshot(&snapshot, CollectorMsg::Refresh { rows, load });
                     ctx.request_repaint();
                 }
@@ -378,6 +392,7 @@ fn collector_worker_loop(
         if last_refresh.elapsed() >= interval_dur {
             let (rows, load) = collector.refresh();
             last_refresh = Instant::now();
+            host_shared.publish(&load, interval);
             publish_snapshot(&snapshot, CollectorMsg::Refresh { rows, load });
             ctx.request_repaint();
         }
@@ -390,6 +405,22 @@ fn collector_worker_loop(
     }
 }
 
+/// 設定画面の「接続先を追加」フォームの入力状態。
+#[derive(Clone, Default)]
+struct RemoteDraft {
+    /// 編集中の接続先インデックス (None = 新規追加)
+    edit: Option<usize>,
+    name: String,
+    host: String,
+    port: String,
+    token: String,
+}
+
+enum RemoteTaskMsg {
+    Test(String, Result<(RemoteInfo, u64), String>),
+    Firewall(Result<(), String>),
+}
+
 pub struct MiniTaskApp {
     collector: CollectorWorker,
     collector_sent_interval: f32,
@@ -397,6 +428,8 @@ pub struct MiniTaskApp {
     collector_sent_animating: bool,
     rows: Vec<ProcRow>,
     load: SysLoad,
+    /// ローカル PC の最新値 (トレイ表示・リモートから戻ったとき用)
+    local_load: SysLoad,
     cpu_hist: VecDeque<f32>,
     /// CPU 温度の推移 (摂氏)
     cpu_temp_hist: VecDeque<f32>,
@@ -519,6 +552,30 @@ pub struct MiniTaskApp {
     // --- アイコン / SMART ---
     icon_cache: IconCache,
     smart_dialog_disk: Option<String>,
+
+    // --- リモート閲覧 ---
+    host: HostController,
+    remote_enabled: bool,
+    remote_lan: bool,
+    remote_port: u16,
+    remote_token: String,
+    remote_targets: Vec<RemoteTarget>,
+    /// 設定画面で変更された公開設定を、閉じたあとに反映する
+    remote_host_dirty: bool,
+    /// 表示中の接続先名 (空 = この PC)
+    remote_source: String,
+    remote_client: Option<RemoteClient>,
+    remote_last_seq: u64,
+    remote_sent_interval: f32,
+    remote_sent_paused: bool,
+    remote_draft: RemoteDraft,
+    remote_local_ip: Option<String>,
+    remote_test: Option<(String, Result<(RemoteInfo, u64), String>)>,
+    remote_test_busy: bool,
+    remote_fw_msg: Option<String>,
+    remote_form_msg: Option<String>,
+    remote_task_tx: Sender<RemoteTaskMsg>,
+    remote_task_rx: Receiver<RemoteTaskMsg>,
 }
 
 /// グラフ履歴へのサンプル反映に必要な値のまとまり。
@@ -615,7 +672,11 @@ impl PerfSample {
 
 impl MiniTaskApp {
     pub fn new(ctx: &egui::Context) -> Self {
-        let settings = AppSettings::load();
+        let mut settings = AppSettings::load();
+        // 公開用トークンが無ければ生成して保存対象に含める
+        if settings.remote_token.is_empty() {
+            settings.remote_token = crate::remote::generate_token().unwrap_or_default();
+        }
         // 最小化中は egui の update が止まるため、別スレッドで最小化を監視して
         // トレイへ格納する (フラグは設定画面から即時に反映される)。
         let minimize_flag = Arc::new(AtomicBool::new(
@@ -626,11 +687,14 @@ impl MiniTaskApp {
             std::thread::Builder::new()
                 .name("minitask-minimize-watch".to_owned())
                 .stack_size(512 * 1024)
-                .spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(250));
-                    if flag.load(Ordering::Relaxed) && integration::try_hide_minimized_window() {
-                        // トレイ格納中はワーキングセットを縮小しておく
-                        integration::trim_working_set();
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if flag.load(Ordering::Relaxed) && integration::try_hide_minimized_window()
+                        {
+                            // トレイ格納中はワーキングセットを縮小しておく
+                            integration::trim_working_set();
+                        }
                     }
                 })
                 .expect("minimize watch thread");
@@ -661,11 +725,20 @@ impl MiniTaskApp {
             Some(_) => true,
             None => settings.initial_tab() == 1,
         };
+        let host_shared = Arc::new(HostShared::new());
+        let mut host = HostController::new(Arc::clone(&host_shared));
+        host.apply(HostConfig {
+            enabled: settings.remote_enabled,
+            lan: settings.remote_lan,
+            port: settings.remote_port,
+            token: settings.remote_token.clone(),
+        });
         let collector = spawn_collector_worker(
             ctx.clone(),
             initial_interval,
             false,
             initial_graph_animation && initial_tab_is_perf,
+            Arc::clone(&host_shared),
         );
 
         // システム統合の適用 (権限不足で失敗しても起動は続ける)
@@ -710,14 +783,19 @@ impl MiniTaskApp {
         } else {
             util::load_background(ctx, &settings.bg_image_path)
         };
-        let bg_image_size = bg_texture.as_ref().map(|t| t.size_vec2()).unwrap_or(Vec2::ZERO);
-        let app = Self {
+        let bg_image_size = bg_texture
+            .as_ref()
+            .map(|t| t.size_vec2())
+            .unwrap_or(Vec2::ZERO);
+        let (remote_task_tx, remote_task_rx) = mpsc::channel();
+        let mut app = Self {
             collector,
             collector_sent_interval: initial_interval,
             collector_sent_paused: false,
             collector_sent_animating: initial_graph_animation && initial_tab_is_perf,
             rows: Vec::new(),
             load: SysLoad::default(),
+            local_load: SysLoad::default(),
             cpu_hist: VecDeque::new(),
             cpu_temp_hist: VecDeque::new(),
             mem_hist: VecDeque::new(),
@@ -861,7 +939,36 @@ impl MiniTaskApp {
             fullscreen: false,
             icon_cache: IconCache::default(),
             smart_dialog_disk: None,
+            host,
+            remote_enabled: settings.remote_enabled,
+            remote_lan: settings.remote_lan,
+            remote_port: settings.remote_port,
+            remote_token: settings.remote_token.clone(),
+            remote_targets: settings.remote_targets.clone(),
+            remote_host_dirty: false,
+            remote_source: String::new(),
+            remote_client: None,
+            remote_last_seq: 0,
+            remote_sent_interval: initial_interval,
+            remote_sent_paused: false,
+            remote_draft: RemoteDraft::default(),
+            remote_local_ip: crate::remote::local_ipv4(),
+            remote_test: None,
+            remote_test_busy: false,
+            remote_fw_msg: None,
+            remote_form_msg: None,
+            remote_task_tx,
+            remote_task_rx,
         };
+        // 前回の表示先が残っていれば自動接続する。
+        if !settings.remote_last_target.is_empty()
+            && app
+                .remote_targets
+                .iter()
+                .any(|t| t.name == settings.remote_last_target)
+        {
+            app.select_remote_source(ctx, settings.remote_last_target.clone());
+        }
         app
     }
 
@@ -877,18 +984,111 @@ impl MiniTaskApp {
         let _ = self.collector.cmd_tx.send(CollectorCmd::RefreshNow);
     }
 
+    /// 表示先を切り替える。履歴は混ざらないよう全消去する。
+    fn select_remote_source(&mut self, ctx: &egui::Context, name: String) {
+        if self.remote_source == name {
+            return;
+        }
+        self.remote_source = name.clone();
+        self.remote_client = None;
+        self.remote_last_seq = 0;
+        self.smart_dialog_disk = None;
+        self.clear_history();
+        self.gpu_sel = None;
+        self.npu_sel = None;
+        if name.is_empty() {
+            self.load = self.local_load.clone();
+            self.normalize_selection();
+        } else if let Some(target) = self.remote_targets.iter().find(|t| t.name == name).cloned() {
+            let client = RemoteClient::start(ctx.clone(), target, self.interval, self.paused);
+            self.remote_sent_interval = self.interval;
+            self.remote_sent_paused = self.paused;
+            self.remote_client = Some(client);
+            self.load = SysLoad::default();
+            self.perf_sel = PerfSel::Cpu;
+        } else {
+            self.remote_source.clear();
+            self.load = self.local_load.clone();
+            self.normalize_selection();
+        }
+        self.remote_test = None;
+    }
+
+    /// ソース切替時に履歴をすべて破棄する。
+    fn clear_history(&mut self) {
+        self.cpu_hist.clear();
+        self.cpu_temp_hist.clear();
+        self.mem_hist.clear();
+        self.disk_active_hist.clear();
+        self.disk_read_hist.clear();
+        self.disk_write_hist.clear();
+        self.gpu_hist.clear();
+        self.gpu_temp_hist.clear();
+        self.npu_hist.clear();
+        self.net_recv_hist.clear();
+        self.net_sent_hist.clear();
+        self.gpu_mem_hist.clear();
+        self.npu_mem_hist.clear();
+        self.core_hist.clear();
+        self.gpu_engine_hist.clear();
+        self.npu_engine_hist.clear();
+        self.last_hist_tick = Instant::now() - Duration::from_secs(10);
+    }
+
+    /// リモートから受け取ったスナップショットを表示用に反映する。
+    fn apply_remote_load(&mut self, load: &SysLoad) {
+        self.load = load.clone();
+        let sample = PerfSample::from_load(load);
+        self.push_history_samples(&sample, 1.0);
+        self.normalize_selection();
+    }
+
+    fn start_remote_test(&mut self, target: RemoteTarget) {
+        if self.remote_test_busy {
+            return;
+        }
+        self.remote_test_busy = true;
+        self.remote_test = None;
+        let tx = self.remote_task_tx.clone();
+        let name = target.name.clone();
+        std::thread::Builder::new()
+            .name("minitask-remote-test".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = crate::remote::ping(&target);
+                let _ = tx.send(RemoteTaskMsg::Test(name, result));
+            })
+            .expect("remote test thread");
+    }
+
+    fn start_firewall_rule(&mut self, port: u16) {
+        self.remote_fw_msg = Some("ファイアウォール規則を追加しています...".to_owned());
+        let tx = self.remote_task_tx.clone();
+        std::thread::Builder::new()
+            .name("minitask-remote-firewall".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = crate::remote::ensure_firewall_rule(port);
+                let _ = tx.send(RemoteTaskMsg::Firewall(result));
+            })
+            .expect("firewall thread");
+    }
+
     fn apply_refresh(&mut self, rows: Vec<ProcRow>, load: SysLoad) {
         self.last_refresh = Instant::now();
         self.rows = rows;
-        // アニメーションOFF時のみここで履歴へ反映。
-        // ON時は fast_tick() が 250ms ごとにシームレスに反映する。
-        if !self.graph_animation {
-            let sample = PerfSample::from_load(&load);
-            self.push_history_samples(&sample, 1.0);
+        // リモート表示中もローカル値は常に更新しておく (トレイ表示・切替用)。
+        if self.remote_source.is_empty() {
+            // アニメーションOFF時のみここで履歴へ反映。
+            // ON時は fast_tick() が 250ms ごとにシームレスに反映する。
+            if !self.graph_animation {
+                let sample = PerfSample::from_load(&load);
+                self.push_history_samples(&sample, 1.0);
+            }
+            self.load = load.clone();
+            self.normalize_selection();
         }
-
-        self.load = load;
-        self.normalize_selection();
+        self.local_load = load;
         if let Some(pid) = self.selected {
             if !self.rows.iter().any(|r| r.pid == pid) {
                 self.selected = None;
@@ -913,8 +1113,11 @@ impl MiniTaskApp {
     fn push_history_samples(&mut self, s: &PerfSample, alpha: f32) {
         self.cpu_hist
             .push_back(smooth_value(self.cpu_hist.back().copied(), s.cpu, alpha));
-        self.mem_hist
-            .push_back(smooth_value(self.mem_hist.back().copied(), s.mem_pct, alpha));
+        self.mem_hist.push_back(smooth_value(
+            self.mem_hist.back().copied(),
+            s.mem_pct,
+            alpha,
+        ));
         if let Some(t) = s.cpu_temp_c {
             let v = smooth_value(self.cpu_temp_hist.back().copied(), t, alpha);
             self.cpu_temp_hist.push_back(v);
@@ -932,7 +1135,8 @@ impl MiniTaskApp {
         for (id, _) in &s.gpus {
             if let Some(t) = gpu_temp_map.get(id.as_str()) {
                 push_device_hist(&mut self.gpu_temp_hist, id, *t, alpha);
-            } else if let Some((_, hist)) = self.gpu_temp_hist.iter_mut().find(|(hid, _)| hid == id) {
+            } else if let Some((_, hist)) = self.gpu_temp_hist.iter_mut().find(|(hid, _)| hid == id)
+            {
                 if let Some(&last) = hist.back() {
                     hist.push_back(last);
                     while hist.len() > HISTORY_LEN + 2 {
@@ -995,8 +1199,10 @@ impl MiniTaskApp {
             .retain(|(id, _)| disk_ids.contains(id.as_str()));
         self.disk_write_hist
             .retain(|(id, _)| disk_ids.contains(id.as_str()));
-        self.gpu_hist.retain(|(id, _)| gpu_ids.contains(id.as_str()));
-        self.npu_hist.retain(|(id, _)| npu_ids.contains(id.as_str()));
+        self.gpu_hist
+            .retain(|(id, _)| gpu_ids.contains(id.as_str()));
+        self.npu_hist
+            .retain(|(id, _)| npu_ids.contains(id.as_str()));
 
         // エンジン種別ごとの履歴 (GPU/NPU の「グラフの変更」用)
         for (key, val) in s.gpu_engines.iter() {
@@ -1103,7 +1309,11 @@ impl MiniTaskApp {
                 .npus
                 .iter()
                 .find(|n| &n.id == id)
-                .map(|n| n.engines.iter().any(|(k, _)| k == self.npu_sel.as_deref().unwrap_or("")))
+                .map(|n| {
+                    n.engines
+                        .iter()
+                        .any(|(k, _)| k == self.npu_sel.as_deref().unwrap_or(""))
+                })
                 .unwrap_or(false);
             if !has {
                 self.npu_sel = None;
@@ -1162,22 +1372,14 @@ impl MiniTaskApp {
                 ColumnKind::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
                 ColumnKind::Cmd => a.cmd.to_lowercase().cmp(&b.cmd.to_lowercase()),
             };
-            if self.sort_desc {
-                ord.reverse()
-            } else {
-                ord
-            }
+            if self.sort_desc { ord.reverse() } else { ord }
         });
         view
     }
 
     fn sort_header(&mut self, ui: &mut egui::Ui, col: ColumnKind) {
         let arrow = if self.sort_col == col {
-            if self.sort_desc {
-                " ▼"
-            } else {
-                " ▲"
-            }
+            if self.sort_desc { " ▼" } else { " ▲" }
         } else {
             ""
         };
@@ -1208,19 +1410,30 @@ impl eframe::App for MiniTaskApp {
                 &self.palette,
                 self.bg_texture.is_some(),
             );
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                if self.always_on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                },
-            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
             self.theme_dirty = false;
         }
         // 起動直後 / フォント変更後はワーキングセットを縮小する
         if self.trim_at.is_some_and(|at| Instant::now() >= at) {
             integration::trim_working_set();
             self.trim_at = None;
+        }
+        // Esc 等で設定画面を閉じた場合も、保留中の公開設定を反映する
+        if !self.settings_open && self.remote_host_dirty {
+            if self.remote_token.is_empty() {
+                self.remote_token = crate::remote::generate_token().unwrap_or_default();
+            }
+            self.host.apply(HostConfig {
+                enabled: self.remote_enabled,
+                lan: self.remote_lan,
+                port: self.remote_port,
+                token: self.remote_token.clone(),
+            });
+            self.remote_host_dirty = false;
         }
         // トレイ復帰: 1フレーム描画したらクローク解除して画面に出す
         if self.pending_uncloak {
@@ -1335,14 +1548,14 @@ impl eframe::App for MiniTaskApp {
             self.last_tray_check = Instant::now();
             if let Some(handle) = self.tray_handle.as_ref() {
                 let tip = if self.tray_usage_tip {
-                    let mem_pct = if self.load.mem_total > 0 {
-                        self.load.mem_used as f32 / self.load.mem_total as f32 * 100.0
+                    let mem_pct = if self.local_load.mem_total > 0 {
+                        self.local_load.mem_used as f32 / self.local_load.mem_total as f32 * 100.0
                     } else {
                         0.0
                     };
                     format!(
                         "MiniTask\nCPU {:.0}%   メモリ {:.0}%",
-                        self.load.cpu, mem_pct
+                        self.local_load.cpu, mem_pct
                     )
                 } else {
                     "MiniTask".to_owned()
@@ -1370,11 +1583,42 @@ impl eframe::App for MiniTaskApp {
             }
         }
         while let Ok(msg) = self.collector.smart_rx.try_recv() {
-            if let Some(disk) = self.load.disks.iter_mut().find(|d| d.id == msg.id) {
-                disk.smart = Some(msg.info);
+            // リモート表示中は相手の SMART を送っていないため、ローカル値だけ更新する。
+            if self.remote_source.is_empty() {
+                if let Some(disk) = self.load.disks.iter_mut().find(|d| d.id == msg.id) {
+                    disk.smart = Some(msg.info);
+                }
             }
         }
-        let animating = self.graph_animation && !self.paused && self.tab == Tab::Performance;
+        // リモートの受信結果を反映 (seq が進んだときだけ)
+        let remote_state = self.remote_client.as_ref().map(|c| c.state());
+        if let Some(state) = remote_state {
+            if state.seq != self.remote_last_seq {
+                self.remote_last_seq = state.seq;
+                if let Some(load) = state.load.as_deref() {
+                    self.apply_remote_load(load);
+                }
+            }
+        }
+        // 接続テスト / ファイアウォール追加の結果
+        while let Ok(msg) = self.remote_task_rx.try_recv() {
+            match msg {
+                RemoteTaskMsg::Test(name, result) => {
+                    self.remote_test_busy = false;
+                    self.remote_test = Some((name, result));
+                }
+                RemoteTaskMsg::Firewall(Ok(())) => {
+                    self.remote_fw_msg = Some("ファイアウォール規則を追加しました。".to_owned());
+                }
+                RemoteTaskMsg::Firewall(Err(e)) => {
+                    self.remote_fw_msg = Some(format!("規則を追加できませんでした: {e}"));
+                }
+            }
+        }
+        let animating = self.graph_animation
+            && !self.paused
+            && self.tab == Tab::Performance
+            && self.remote_source.is_empty();
         if (self.collector_sent_interval - self.interval).abs() > f32::EPSILON {
             self.collector_sent_interval = self.interval;
             let _ = self
@@ -1395,6 +1639,17 @@ impl eframe::App for MiniTaskApp {
                 .collector
                 .cmd_tx
                 .send(CollectorCmd::SetAnimating(animating));
+        }
+        // リモート取得間隔・一時停止をクライアントへ反映
+        if let Some(client) = &self.remote_client {
+            if (self.remote_sent_interval - self.interval).abs() > f32::EPSILON {
+                self.remote_sent_interval = self.interval;
+                client.set_interval(self.interval);
+            }
+            if self.remote_sent_paused != self.paused {
+                self.remote_sent_paused = self.paused;
+                client.set_paused(self.paused);
+            }
         }
         if animating {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -1593,6 +1848,12 @@ impl MiniTaskApp {
             bg_overlay_alpha: self.bg_overlay_alpha,
             window_opacity: self.window_opacity,
             last_update_check: self.last_update_check,
+            remote_enabled: self.remote_enabled,
+            remote_lan: self.remote_lan,
+            remote_port: self.remote_port,
+            remote_token: self.remote_token.clone(),
+            remote_targets: self.remote_targets.clone(),
+            remote_last_target: self.remote_source.clone(),
         }
     }
 
@@ -1680,7 +1941,8 @@ impl MiniTaskApp {
                         for &c in &visible {
                             table_row.col(|ui| {
                                 if c == ColumnKind::Name {
-                                    if let Some(tex) = icons.get(&row.pid).and_then(|t| t.as_ref()) {
+                                    if let Some(tex) = icons.get(&row.pid).and_then(|t| t.as_ref())
+                                    {
                                         icon::paint(ui, tex);
                                     }
                                 }
@@ -1704,14 +1966,20 @@ impl MiniTaskApp {
                                 ui.close();
                             }
                             if ui
-                                .add_enabled(!row.exe.is_empty(), egui::Button::new("ファイルの場所を開く"))
+                                .add_enabled(
+                                    !row.exe.is_empty(),
+                                    egui::Button::new("ファイルの場所を開く"),
+                                )
                                 .clicked()
                             {
                                 open_location(&row.exe);
                                 ui.close();
                             }
                             if ui
-                                .add_enabled(!row.cmd.is_empty(), egui::Button::new("コマンドラインをコピー"))
+                                .add_enabled(
+                                    !row.cmd.is_empty(),
+                                    egui::Button::new("コマンドラインをコピー"),
+                                )
                                 .clicked()
                             {
                                 ui.ctx().copy_text(row.cmd.clone());
@@ -1766,7 +2034,16 @@ impl MiniTaskApp {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 84.0), egui::Sense::click());
         Self::paint_nav_background(ui, rect, resp.hovered(), selected, color, 84.0, pal);
         let graph_rect = Self::nav_graph_rect(rect);
-        util::paint_mini_dual_graph(ui.painter(), graph_rect, read, write, max, read_color, write_color, style);
+        util::paint_mini_dual_graph(
+            ui.painter(),
+            graph_rect,
+            read,
+            write,
+            max,
+            read_color,
+            write_color,
+            style,
+        );
         Self::paint_nav_text(ui, rect, label, detail, value, color);
         resp
     }
@@ -1930,8 +2207,13 @@ impl MiniTaskApp {
             );
             ui.add_space((170.0 - resp.rect.width()).max(10.0));
             ui.add(
-                egui::Label::new(RichText::new(value.into()).size(13.0).monospace().color(color))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(value.into())
+                        .size(13.0)
+                        .monospace()
+                        .color(color),
+                )
+                .wrap(),
             );
         });
     }
@@ -1945,7 +2227,11 @@ impl MiniTaskApp {
             (CpuGraphMode::PerCore, "論理プロセッサ"),
         ];
         for (mode, label) in modes {
-            let mark = if self.cpu_graph_mode == mode { "✓ " } else { "   " };
+            let mark = if self.cpu_graph_mode == mode {
+                "✓ "
+            } else {
+                "   "
+            };
             if ui.button(format!("{mark}{label}")).clicked() {
                 self.cpu_graph_mode = mode;
                 ui.close();
@@ -2021,7 +2307,11 @@ impl MiniTaskApp {
             } else {
                 crate::perf::engine_display_name(key)
             };
-            let mark = if sel.as_deref() == Some(key.as_str()) { "✓ " } else { "   " };
+            let mark = if sel.as_deref() == Some(key.as_str()) {
+                "✓ "
+            } else {
+                "   "
+            };
             if ui.button(format!("{mark}{name}")).clicked() {
                 *sel = Some(key.clone());
                 ui.close();
@@ -2031,13 +2321,98 @@ impl MiniTaskApp {
     }
 
     fn performance_tab(&mut self, ui: &mut egui::Ui) {
+        let mut chosen_source: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label("表示先:");
+            let current = if self.remote_source.is_empty() {
+                "この PC".to_owned()
+            } else {
+                self.remote_source.clone()
+            };
+            egui::ComboBox::from_id_salt("perf_source")
+                .width(220.0)
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.remote_source.is_empty(), "この PC")
+                        .clicked()
+                    {
+                        chosen_source = Some(String::new());
+                    }
+                    for target in &self.remote_targets {
+                        let selected = self.remote_source == target.name;
+                        let label = format!("{} ({}:{})", target.name, target.host, target.port);
+                        if ui.selectable_label(selected, label).clicked() {
+                            chosen_source = Some(target.name.clone());
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("接続先を追加...").clicked() {
+                        self.settings_open = true;
+                        self.settings_page = 4;
+                    }
+                });
+
+            let state = self.remote_client.as_ref().map(|c| c.state());
+            if let Some(state) = state {
+                let (color, text) = match state.phase {
+                    RemotePhase::Connecting => (self.palette.warn, "接続中...".to_owned()),
+                    RemotePhase::Connected => {
+                        (self.palette.mem, format!("接続中 ({} ms)", state.rtt_ms))
+                    }
+                    RemotePhase::Error => (self.palette.danger, "切断 (再試行中)".to_owned()),
+                };
+                ui.separator();
+                ui.label(RichText::new("●").color(color));
+                ui.label(RichText::new(format!("{} — {}", state.host, text)).color(color));
+                if state.phase == RemotePhase::Connected {
+                    let age = state.effective_age_ms();
+                    let stale = state.interval_ms > 0 && age > state.interval_ms as u64 * 3 + 1500;
+                    ui.label(
+                        RichText::new(format!("最終受信 {:.1} 秒前", age as f32 / 1000.0))
+                            .small()
+                            .color(if stale {
+                                self.palette.warn
+                            } else {
+                                ui.visuals().weak_text_color()
+                            }),
+                    );
+                    if stale {
+                        ui.label(
+                            RichText::new("相手側の更新が止まっています")
+                                .small()
+                                .color(self.palette.warn),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "相手 v{} / 遅延 {} ms",
+                            state.app_version, state.rtt_ms
+                        ))
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                } else if let Some(err) = &state.error {
+                    ui.label(RichText::new(err).small().color(self.palette.danger));
+                }
+                if ui.button("再接続").clicked() {
+                    if let Some(client) = &self.remote_client {
+                        client.refresh_now();
+                    }
+                }
+            }
+        });
+        if let Some(name) = chosen_source {
+            self.select_remote_source(ui.ctx(), name);
+        }
+        ui.separator();
         let mem_pct = if self.load.mem_total > 0 {
             self.load.mem_used as f32 / self.load.mem_total as f32 * 100.0
         } else {
             0.0
         };
         // なめらか補間の位相 (0..1): 高速サンプリング (250ms) の進み具合
-        let phase = if self.graph_animation && !self.paused {
+        let phase = if self.graph_animation && !self.paused && self.remote_source.is_empty() {
             (self.last_hist_tick.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0)
         } else {
             0.0
@@ -2121,103 +2496,107 @@ impl MiniTaskApp {
         let mut clicked_sel: Option<PerfSel> = None;
         // グラフ単独表示モードでは左ナビを隠す
         if !self.graph_solo {
-        egui::Panel::left("perf_nav")
-            .exact_size(280.0)
-            .resizable(false)
-            .drag_to_open(false)
-            .show(ui, |ui| {
-                // デバイスが増えても左ナビからアクセスできるようスクロール可能に
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                ui.add_space(4.0);
-                for (sel, label, detail, value, hist, color) in top_items {
-                    let resp = Self::perf_nav_item(
-                        ui,
-                        &label,
-                        &detail,
-                        &value,
-                        hist,
-                        color,
-                        self.perf_sel == sel,
-                        style,
-                        &self.palette,
-                    );
-                    if resp.clicked() {
-                        clicked_sel = Some(sel);
-                    }
-                }
-                // ディスク: 物理ディスク単位、読み取り/書き込みの 2 本線グラフ
-                for d in &self.load.disks {
-                    let rh = find_hist(&self.disk_read_hist, &d.id, &empty_hist);
-                    let wh = find_hist(&self.disk_write_hist, &d.id, &empty_hist);
-                    let max = util::nice_max(rh, wh);
-                    let val = util::fmt_rate(d.read_bps.max(d.write_bps));
-                    let sel = PerfSel::Disk(d.id.clone());
-                    let resp = Self::perf_nav_item_dual(
-                        ui,
-                        &d.label,
-                        &d.type_label,
-                        &val,
-                        rh,
-                        wh,
-                        max,
-                        self.palette.disk_write,
-                        self.palette.cpu,
-                        self.palette.disk_write,
-                        self.perf_sel == sel,
-                        style,
-                        &self.palette,
-                    );
-                    if resp.clicked() {
-                        clicked_sel = Some(sel);
-                    }
-                }
-                // ネットワーク: アダプターごと、受信(緑)/送信(黄) の 2 本線
-                for a in &self.load.adapters {
-                    let rh = find_hist(&self.net_recv_hist, &a.id, &empty_hist);
-                    let sh = find_hist(&self.net_sent_hist, &a.id, &empty_hist);
-                    let max = util::nice_max(rh, sh);
-                    let val = util::fmt_rate(a.recv_bps.max(a.sent_bps));
-                    let sel = PerfSel::Net(a.id.clone());
-                    let detail = if a.is_wifi { "Wi-Fi" } else { "イーサネット" };
-                    let resp = Self::perf_nav_item_dual(
-                        ui,
-                        &a.label,
-                        detail,
-                        &val,
-                        rh,
-                        sh,
-                        max,
-                        self.palette.net_recv,
-                        self.palette.net_recv,
-                        self.palette.net_send,
-                        self.perf_sel == sel,
-                        style,
-                        &self.palette,
-                    );
-                    if resp.clicked() {
-                        clicked_sel = Some(sel);
-                    }
-                }
-                for (sel, label, detail, value, hist, color) in bottom_items {
-                    let resp = Self::perf_nav_item(
-                        ui,
-                        &label,
-                        &detail,
-                        &value,
-                        hist,
-                        color,
-                        self.perf_sel == sel,
-                        style,
-                        &self.palette,
-                    );
-                    if resp.clicked() {
-                        clicked_sel = Some(sel);
-                    }
-                }
-                    });
-            });
+            egui::Panel::left("perf_nav")
+                .exact_size(280.0)
+                .resizable(false)
+                .drag_to_open(false)
+                .show(ui, |ui| {
+                    // デバイスが増えても左ナビからアクセスできるようスクロール可能に
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            for (sel, label, detail, value, hist, color) in top_items {
+                                let resp = Self::perf_nav_item(
+                                    ui,
+                                    &label,
+                                    &detail,
+                                    &value,
+                                    hist,
+                                    color,
+                                    self.perf_sel == sel,
+                                    style,
+                                    &self.palette,
+                                );
+                                if resp.clicked() {
+                                    clicked_sel = Some(sel);
+                                }
+                            }
+                            // ディスク: 物理ディスク単位、読み取り/書き込みの 2 本線グラフ
+                            for d in &self.load.disks {
+                                let rh = find_hist(&self.disk_read_hist, &d.id, &empty_hist);
+                                let wh = find_hist(&self.disk_write_hist, &d.id, &empty_hist);
+                                let max = util::nice_max(rh, wh);
+                                let val = util::fmt_rate(d.read_bps.max(d.write_bps));
+                                let sel = PerfSel::Disk(d.id.clone());
+                                let resp = Self::perf_nav_item_dual(
+                                    ui,
+                                    &d.label,
+                                    &d.type_label,
+                                    &val,
+                                    rh,
+                                    wh,
+                                    max,
+                                    self.palette.disk_write,
+                                    self.palette.cpu,
+                                    self.palette.disk_write,
+                                    self.perf_sel == sel,
+                                    style,
+                                    &self.palette,
+                                );
+                                if resp.clicked() {
+                                    clicked_sel = Some(sel);
+                                }
+                            }
+                            // ネットワーク: アダプターごと、受信(緑)/送信(黄) の 2 本線
+                            for a in &self.load.adapters {
+                                let rh = find_hist(&self.net_recv_hist, &a.id, &empty_hist);
+                                let sh = find_hist(&self.net_sent_hist, &a.id, &empty_hist);
+                                let max = util::nice_max(rh, sh);
+                                let val = util::fmt_rate(a.recv_bps.max(a.sent_bps));
+                                let sel = PerfSel::Net(a.id.clone());
+                                let detail = if a.is_wifi {
+                                    "Wi-Fi"
+                                } else {
+                                    "イーサネット"
+                                };
+                                let resp = Self::perf_nav_item_dual(
+                                    ui,
+                                    &a.label,
+                                    detail,
+                                    &val,
+                                    rh,
+                                    sh,
+                                    max,
+                                    self.palette.net_recv,
+                                    self.palette.net_recv,
+                                    self.palette.net_send,
+                                    self.perf_sel == sel,
+                                    style,
+                                    &self.palette,
+                                );
+                                if resp.clicked() {
+                                    clicked_sel = Some(sel);
+                                }
+                            }
+                            for (sel, label, detail, value, hist, color) in bottom_items {
+                                let resp = Self::perf_nav_item(
+                                    ui,
+                                    &label,
+                                    &detail,
+                                    &value,
+                                    hist,
+                                    color,
+                                    self.perf_sel == sel,
+                                    style,
+                                    &self.palette,
+                                );
+                                if resp.clicked() {
+                                    clicked_sel = Some(sel);
+                                }
+                            }
+                        });
+                });
         }
         if let Some(sel) = clicked_sel {
             self.perf_sel = sel;
@@ -2240,827 +2619,954 @@ impl MiniTaskApp {
                 bottom: 12,
             })
             .show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-        // --- 中央: 選択中メトリクスの大きなグラフと詳細 ---
-        // GPU/NPU はエンジン種別が選択されていればそのグラフを表示する
-        let (title, subtitle, value, hist, color) = match &self.perf_sel {
-            PerfSel::Cpu => (
-                "CPU".to_owned(),
-                if self.load.cpu_brand.is_empty() {
-                    "プロセッサ".to_owned()
-                } else {
-                    self.load.cpu_brand.clone()
-                },
-                format!("{:.0}%", self.load.cpu),
-                &self.cpu_hist,
-                self.palette.cpu,
-            ),
-            PerfSel::Ram => (
-                "メモリ".to_owned(),
-                "物理メモリ (RAM)".to_owned(),
-                format!("{mem_pct:.0}%"),
-                &self.mem_hist,
-                self.palette.mem,
-            ),
-            PerfSel::Disk(id) => {
-                let d = self.load.disks.iter().find(|d| &d.id == id);
-                let title = d
-                    .map(|d| d.label.clone())
-                    .unwrap_or_else(|| "ディスク".to_owned());
-                let value = d
-                    .map(|d| format!("{:.0}%", d.active_pct))
-                    .unwrap_or_else(|| "0%".to_owned());
-                let subtitle = d
-                    .map(|d| d.type_label.clone())
-                    .unwrap_or_else(|| "ストレージ".to_owned());
-                let h = find_hist(&self.disk_active_hist, id, &empty_hist);
-                (title, subtitle, value, h, self.palette.mem)
-            }
-            PerfSel::Gpu(id) => {
-                let g = self.load.gpus.iter().find(|g| &g.id == id);
-                let model = g
-                    .map(|g| g.model.clone())
-                    .unwrap_or_else(|| "GPU".to_owned());
-                let label = g
-                    .map(|g| g.label.clone())
-                    .unwrap_or_else(|| "GPU".to_owned());
-                let usage = g.map(|g| g.usage).unwrap_or(0.0);
-                let overall = (
-                    label.clone(),
-                    model.clone(),
-                    format!("{usage:.0}%"),
-                    find_hist(&self.gpu_hist, id, &empty_hist),
-                    self.palette.gpu,
-                );
-                if let (Some(g), Some(key)) = (g, self.gpu_sel.clone()) {
-                    if let Some((_, v)) = g.engines.iter().find(|(k, _)| *k == key) {
-                        let name = crate::perf::engine_display_name(&key);
-                        let h = find_hist(&self.gpu_engine_hist, &key, &empty_hist);
-                        (
-                            format!("{label} — {name}"),
-                            model,
-                            format!("{v:.0}%"),
-                            h,
-                            self.palette.gpu,
-                        )
-                    } else {
-                        overall
-                    }
-                } else {
-                    overall
-                }
-            }
-            PerfSel::Npu(id) => {
-                let n = self.load.npus.iter().find(|n| &n.id == id);
-                let label = n
-                    .map(|n| n.label.clone())
-                    .unwrap_or_else(|| "NPU".to_owned());
-                let name = n.map(|n| n.name.clone()).unwrap_or_default();
-                let usage = n.map(|n| n.usage).unwrap_or(0.0);
-                let npu_sub = if self.load.npu_available {
-                    "NPU エンジン".to_owned()
-                } else {
-                    name
-                };
-                let overall = (
-                    label.clone(),
-                    npu_sub.clone(),
-                    format!("{usage:.0}%"),
-                    find_hist(&self.npu_hist, id, &empty_hist),
-                    self.palette.npu,
-                );
-                if let Some(key) = self.npu_sel.clone() {
-                    let cur = n.and_then(|n| n.engines.iter().find(|(k, _)| *k == key));
-                    if let Some((_, v)) = cur {
-                        let dname = crate::perf::npu_engine_display_name(&key);
-                        let hist_key = format!("{id}|{key}");
-                        let h = find_hist(&self.npu_engine_hist, &hist_key, &empty_hist);
-                        (
-                            format!("{label} — {dname}"),
-                            npu_sub,
-                            format!("{v:.0}%"),
-                            h,
-                            self.palette.npu,
-                        )
-                    } else {
-                        overall
-                    }
-                } else {
-                    overall
-                }
-            }
-            PerfSel::Net(id) => {
-                let a = self.load.adapters.iter().find(|x| &x.id == id);
-                let title = a
-                    .map(|a| a.label.clone())
-                    .unwrap_or_else(|| "ネットワーク".to_owned());
-                let subtitle = a
-                    .map(|a| a.description.clone())
-                    .unwrap_or_else(|| "ネットワーク アダプター".to_owned());
-                let value = a
-                    .map(|a| util::fmt_rate(a.recv_bps.max(a.sent_bps)))
-                    .unwrap_or_else(|| "0 KB/秒".to_owned());
-                let h = find_hist(&self.net_recv_hist, id, &empty_hist);
-                (title, subtitle, value, h, self.palette.net_recv)
-            }
-        };
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // --- 中央: 選択中メトリクスの大きなグラフと詳細 ---
+                        // GPU/NPU はエンジン種別が選択されていればそのグラフを表示する
+                        let (title, subtitle, value, hist, color) = match &self.perf_sel {
+                            PerfSel::Cpu => (
+                                "CPU".to_owned(),
+                                if self.load.cpu_brand.is_empty() {
+                                    "プロセッサ".to_owned()
+                                } else {
+                                    self.load.cpu_brand.clone()
+                                },
+                                format!("{:.0}%", self.load.cpu),
+                                &self.cpu_hist,
+                                self.palette.cpu,
+                            ),
+                            PerfSel::Ram => (
+                                "メモリ".to_owned(),
+                                "物理メモリ (RAM)".to_owned(),
+                                format!("{mem_pct:.0}%"),
+                                &self.mem_hist,
+                                self.palette.mem,
+                            ),
+                            PerfSel::Disk(id) => {
+                                let d = self.load.disks.iter().find(|d| &d.id == id);
+                                let title = d
+                                    .map(|d| d.label.clone())
+                                    .unwrap_or_else(|| "ディスク".to_owned());
+                                let value = d
+                                    .map(|d| format!("{:.0}%", d.active_pct))
+                                    .unwrap_or_else(|| "0%".to_owned());
+                                let subtitle = d
+                                    .map(|d| d.type_label.clone())
+                                    .unwrap_or_else(|| "ストレージ".to_owned());
+                                let h = find_hist(&self.disk_active_hist, id, &empty_hist);
+                                (title, subtitle, value, h, self.palette.mem)
+                            }
+                            PerfSel::Gpu(id) => {
+                                let g = self.load.gpus.iter().find(|g| &g.id == id);
+                                let model = g
+                                    .map(|g| g.model.clone())
+                                    .unwrap_or_else(|| "GPU".to_owned());
+                                let label = g
+                                    .map(|g| g.label.clone())
+                                    .unwrap_or_else(|| "GPU".to_owned());
+                                let usage = g.map(|g| g.usage).unwrap_or(0.0);
+                                let overall = (
+                                    label.clone(),
+                                    model.clone(),
+                                    format!("{usage:.0}%"),
+                                    find_hist(&self.gpu_hist, id, &empty_hist),
+                                    self.palette.gpu,
+                                );
+                                if let (Some(g), Some(key)) = (g, self.gpu_sel.clone()) {
+                                    if let Some((_, v)) = g.engines.iter().find(|(k, _)| *k == key)
+                                    {
+                                        let name = crate::perf::engine_display_name(&key);
+                                        let h = find_hist(&self.gpu_engine_hist, &key, &empty_hist);
+                                        (
+                                            format!("{label} — {name}"),
+                                            model,
+                                            format!("{v:.0}%"),
+                                            h,
+                                            self.palette.gpu,
+                                        )
+                                    } else {
+                                        overall
+                                    }
+                                } else {
+                                    overall
+                                }
+                            }
+                            PerfSel::Npu(id) => {
+                                let n = self.load.npus.iter().find(|n| &n.id == id);
+                                let label = n
+                                    .map(|n| n.label.clone())
+                                    .unwrap_or_else(|| "NPU".to_owned());
+                                let name = n.map(|n| n.name.clone()).unwrap_or_default();
+                                let usage = n.map(|n| n.usage).unwrap_or(0.0);
+                                let npu_sub = if self.load.npu_available {
+                                    "NPU エンジン".to_owned()
+                                } else {
+                                    name
+                                };
+                                let overall = (
+                                    label.clone(),
+                                    npu_sub.clone(),
+                                    format!("{usage:.0}%"),
+                                    find_hist(&self.npu_hist, id, &empty_hist),
+                                    self.palette.npu,
+                                );
+                                if let Some(key) = self.npu_sel.clone() {
+                                    let cur =
+                                        n.and_then(|n| n.engines.iter().find(|(k, _)| *k == key));
+                                    if let Some((_, v)) = cur {
+                                        let dname = crate::perf::npu_engine_display_name(&key);
+                                        let hist_key = format!("{id}|{key}");
+                                        let h = find_hist(
+                                            &self.npu_engine_hist,
+                                            &hist_key,
+                                            &empty_hist,
+                                        );
+                                        (
+                                            format!("{label} — {dname}"),
+                                            npu_sub,
+                                            format!("{v:.0}%"),
+                                            h,
+                                            self.palette.npu,
+                                        )
+                                    } else {
+                                        overall
+                                    }
+                                } else {
+                                    overall
+                                }
+                            }
+                            PerfSel::Net(id) => {
+                                let a = self.load.adapters.iter().find(|x| &x.id == id);
+                                let title = a
+                                    .map(|a| a.label.clone())
+                                    .unwrap_or_else(|| "ネットワーク".to_owned());
+                                let subtitle = a
+                                    .map(|a| a.description.clone())
+                                    .unwrap_or_else(|| "ネットワーク アダプター".to_owned());
+                                let value = a
+                                    .map(|a| util::fmt_rate(a.recv_bps.max(a.sent_bps)))
+                                    .unwrap_or_else(|| "0 KB/秒".to_owned());
+                                let h = find_hist(&self.net_recv_hist, id, &empty_hist);
+                                (title, subtitle, value, h, self.palette.net_recv)
+                            }
+                        };
 
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(22.0).strong().color(color));
-                ui.label(
-                    RichText::new(subtitle)
-                        .size(12.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(value)
-                        .size(32.0)
-                        .strong()
-                        .monospace()
-                        .color(color),
-                );
-            });
-        });
-        ui.add_space(10.0);
-        // ヘッダー・ラベル・詳細情報 (最大 6 行)・区切り線・余白の予約分 ~320px
-        let avail_h = viewport_h;
-        let gh = if self.graph_solo {
-            (avail_h - 60.0).clamp(120.0, 2000.0)
-        } else {
-            (avail_h * 0.52).min(avail_h - overhead).clamp(80.0, 340.0)
-        };
-        let gw = ui.available_width().clamp(60.0, 4000.0);
-        // グラフのダブルクリックで単独表示を切り替える
-        let mut graph_double_clicked = false;
-
-        if self.perf_sel == PerfSel::Cpu && self.cpu_graph_mode == CpuGraphMode::PerCore {
-            // 論理プロセッサごとのグラフ
-            let n = self.core_hist.len().max(1);
-            let rows = if n <= 4 { 1 } else { 2 };
-            let cols = n.div_ceil(rows);
-            // 行間には egui が item_spacing.y を挿入するので考慮する
-            let row_gap = ui.spacing().item_spacing.y;
-            let ch = ((gh - (rows as f32 - 1.0) * row_gap) / rows as f32).max(36.0);
-            const CELL_GAP: f32 = 6.0;
-            for row in 0..rows {
-                // 1 行分の領域をまとめて確保し、セルは内側に手動配置する。
-                // (セルごとに allocate_exact_size すると item_spacing.x が
-                //  自動挿入され、右端がはみ出すため)
-                let w = ui.available_width().clamp(0.0, 8000.0);
-                let (row_rect, row_resp) =
-                    ui.allocate_exact_size(Vec2::new(w, ch), egui::Sense::click());
-                graph_double_clicked |= row_resp.double_clicked();
-                let cw = ((w - (cols as f32 - 1.0) * CELL_GAP) / cols as f32).max(24.0);
-                for col in 0..cols {
-                    let idx = row * cols + col;
-                    if idx >= self.core_hist.len() {
-                        break;
-                    }
-                    let left = row_rect.left() + col as f32 * (cw + CELL_GAP);
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(left, row_rect.top()),
-                        Vec2::new(cw, ch),
-                    );
-                    if rect.right() > row_rect.right() + 1.0 {
-                        break;
-                    }
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-                    let cur = self.load.core_usage.get(idx).copied().unwrap_or(0.0);
-                    painter.text(
-                        rect.left_top() + egui::vec2(8.0, 4.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("CPU {idx}"),
-                        egui::FontId::proportional(11.0),
-                        ui.visuals().weak_text_color(),
-                    );
-                    painter.text(
-                        egui::pos2(rect.right() - 8.0, rect.top() + 4.0),
-                        egui::Align2::RIGHT_TOP,
-                        format!("{cur:.0}%"),
-                        egui::FontId::proportional(11.0),
-                        self.palette.cpu,
-                    );
-                    let graph_rect = egui::Rect::from_min_max(
-                        egui::pos2(rect.left() + 6.0, rect.top() + 20.0),
-                        egui::pos2(rect.right() - 6.0, rect.bottom() - 4.0),
-                    );
-                    util::paint_mini_graph(
-                        painter,
-                        graph_rect,
-                        &self.core_hist[idx],
-                        100.0,
-                        self.palette.cpu,
-                        style,
-                    );
-                }
-                // 論理プロセッサ表示でも右クリックで「全体的な使用率」に戻せる
-                row_resp.context_menu(|ui| self.cpu_graph_menu(ui));
-            }
-        } else if let Some((ah, rh, wh, max)) = disk_dual {
-            // 2 段構成:
-            // 上 = アクティブな時間 (%)、下 = ディスクの転送速度 (読み取り/書き込み)
-            let main_h = (gh * 0.62).max(80.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("アクティブな時間")
-                        .size(12.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-            });
-            let resp = util::perf_chart(ui, &ah, 100.0, self.palette.mem, Vec2::new(gw, main_h), style);
-            graph_double_clicked |= resp.double_clicked();
-            resp.context_menu(|ui| {
-                    Self::update_speed_menu(
-                        ui,
-                        &mut self.interval,
-                        &mut self.paused,
-                        &mut self.graph_animation,
-                        &mut self.graph_spline,
-                    )
-                });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("ディスクの転送速度")
-                        .size(12.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{}/秒", util::fmt_bytes(max as u64)))
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                });
-            });
-            let r = util::perf_dual_chart(
-                ui,
-                &rh,
-                &wh,
-                max,
-                self.palette.cpu,
-                self.palette.disk_write,
-                Vec2::new(gw, (gh - main_h - 12.0).max(60.0)),
-                style,
-            );
-            graph_double_clicked |= r.double_clicked();
-        } else if let Some((rh, sh, max)) = net_dual {
-            // ネットワーク: 送信(黄) / 受信(緑) の 2 本線 (凡例付き)
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("送信 / 受信")
-                        .size(12.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{}/秒", util::fmt_bytes(max as u64)))
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                });
-            });
-            let r = util::perf_dual_chart(
-                ui,
-                &rh,
-                &sh,
-                max,
-                self.palette.net_recv,
-                self.palette.net_send,
-                Vec2::new(gw, gh),
-                style,
-            );
-            graph_double_clicked |= r.double_clicked();
-            r.context_menu(|ui| {
-                Self::update_speed_menu(
-                    ui,
-                    &mut self.interval,
-                    &mut self.paused,
-                    &mut self.graph_animation,
-                    &mut self.graph_spline,
-                )
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("■ 送信").size(11.0).color(self.palette.net_send));
-                ui.label(RichText::new("■ 受信").size(11.0).color(self.palette.net_recv));
-            });
-        } else {
-            let resp = util::perf_chart(ui, hist, 100.0, color, Vec2::new(gw, gh), style);
-            graph_double_clicked |= resp.double_clicked();
-            if self.perf_sel == PerfSel::Cpu {
-                let label = self
-                    .load
-                    .cpu_temp_c
-                    .map(|t| util::format_temp(t, self.temp_unit))
-                    .unwrap_or_else(|| "温度 —".to_owned());
-                util::paint_temp_overlay(
-                    ui,
-                    resp.rect,
-                    &self.cpu_temp_hist,
-                    self.palette.warn,
-                    style,
-                    &label,
-                );
-            } else if let PerfSel::Gpu(id) = &self.perf_sel {
-                let label = self
-                    .load
-                    .gpus
-                    .iter()
-                    .position(|g| &g.id == id)
-                    .and_then(|index| self.load.gpu_temps.get(index).copied().flatten())
-                    .map(|t| util::format_temp(t, self.temp_unit))
-                    .unwrap_or_else(|| "温度 —".to_owned());
-                let hist = find_hist(&self.gpu_temp_hist, id, &empty_hist);
-                util::paint_temp_overlay(ui, resp.rect, hist, self.palette.warn, style, &label);
-            }
-            match &self.perf_sel {
-                PerfSel::Cpu => {
-                    resp.on_hover_text("右クリックでグラフの変更")
-                        .context_menu(|ui| self.cpu_graph_menu(ui));
-                }
-                PerfSel::Gpu(id) => {
-                    let engines = self
-                        .load
-                        .gpus
-                        .iter()
-                        .find(|g| &g.id == id)
-                        .map(|g| g.engines.clone())
-                        .unwrap_or_default();
-                    let sel = &mut self.gpu_sel;
-                    let interval = &mut self.interval;
-                    let paused = &mut self.paused;
-                    let animation = &mut self.graph_animation;
-                    let spline = &mut self.graph_spline;
-                    resp.on_hover_text("右クリックでグラフの変更 (エンジン種別)")
-                        .context_menu(move |ui| {
-                            Self::engine_graph_menu(
-                                ui,
-                                sel,
-                                &engines,
-                                false,
-                                interval,
-                                paused,
-                                animation,
-                                spline,
-                            )
-                        });
-                    // 「専用 GPU メモリ」の第2グラフ
-                    let mem_hist = self.gpu_mem_hist.clone();
-                    let mem_max = util::nice_max(&mem_hist, &mem_hist);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("専用 GPU メモリ")
-                                .size(12.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(util::fmt_bytes(mem_max as u64))
-                                    .size(11.0)
-                                    .color(ui.visuals().weak_text_color()),
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(title).size(22.0).strong().color(color));
+                                ui.label(
+                                    RichText::new(subtitle)
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(value)
+                                            .size(32.0)
+                                            .strong()
+                                            .monospace()
+                                            .color(color),
+                                    );
+                                },
                             );
                         });
-                    });
-                    let r = util::perf_dual_chart(
-                        ui,
-                        &mem_hist,
-                        &mem_hist,
-                        mem_max,
-                        self.palette.gpu,
-                        self.palette.gpu,
-                        Vec2::new(gw, (gh * 0.3).max(50.0)),
-                        style,
-                    );
-                    graph_double_clicked |= r.double_clicked();
-                }
-                PerfSel::Npu(id) => {
-                    let engines = self
-                        .load
-                        .npus
-                        .iter()
-                        .find(|n| &n.id == id)
-                        .map(|n| n.engines.clone())
-                        .unwrap_or_default();
-                    if !engines.is_empty() {
-                        let sel = &mut self.npu_sel;
-                        let interval = &mut self.interval;
-                        let paused = &mut self.paused;
-                        let animation = &mut self.graph_animation;
-                        let spline = &mut self.graph_spline;
-                        resp.on_hover_text("右クリックでグラフの変更 (エンジン種別)")
-                            .context_menu(move |ui| {
-                                Self::engine_graph_menu(
+                        ui.add_space(10.0);
+                        // ヘッダー・ラベル・詳細情報 (最大 6 行)・区切り線・余白の予約分 ~320px
+                        let avail_h = viewport_h;
+                        let gh = if self.graph_solo {
+                            (avail_h - 60.0).clamp(120.0, 2000.0)
+                        } else {
+                            (avail_h * 0.52).min(avail_h - overhead).clamp(80.0, 340.0)
+                        };
+                        let gw = ui.available_width().clamp(60.0, 4000.0);
+                        // グラフのダブルクリックで単独表示を切り替える
+                        let mut graph_double_clicked = false;
+
+                        if self.perf_sel == PerfSel::Cpu
+                            && self.cpu_graph_mode == CpuGraphMode::PerCore
+                        {
+                            // 論理プロセッサごとのグラフ
+                            let n = self.core_hist.len().max(1);
+                            let rows = if n <= 4 { 1 } else { 2 };
+                            let cols = n.div_ceil(rows);
+                            // 行間には egui が item_spacing.y を挿入するので考慮する
+                            let row_gap = ui.spacing().item_spacing.y;
+                            let ch = ((gh - (rows as f32 - 1.0) * row_gap) / rows as f32).max(36.0);
+                            const CELL_GAP: f32 = 6.0;
+                            for row in 0..rows {
+                                // 1 行分の領域をまとめて確保し、セルは内側に手動配置する。
+                                // (セルごとに allocate_exact_size すると item_spacing.x が
+                                //  自動挿入され、右端がはみ出すため)
+                                let w = ui.available_width().clamp(0.0, 8000.0);
+                                let (row_rect, row_resp) =
+                                    ui.allocate_exact_size(Vec2::new(w, ch), egui::Sense::click());
+                                graph_double_clicked |= row_resp.double_clicked();
+                                let cw =
+                                    ((w - (cols as f32 - 1.0) * CELL_GAP) / cols as f32).max(24.0);
+                                for col in 0..cols {
+                                    let idx = row * cols + col;
+                                    if idx >= self.core_hist.len() {
+                                        break;
+                                    }
+                                    let left = row_rect.left() + col as f32 * (cw + CELL_GAP);
+                                    let rect = egui::Rect::from_min_size(
+                                        egui::pos2(left, row_rect.top()),
+                                        Vec2::new(cw, ch),
+                                    );
+                                    if rect.right() > row_rect.right() + 1.0 {
+                                        break;
+                                    }
+                                    let painter = ui.painter();
+                                    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+                                    let cur = self.load.core_usage.get(idx).copied().unwrap_or(0.0);
+                                    painter.text(
+                                        rect.left_top() + egui::vec2(8.0, 4.0),
+                                        egui::Align2::LEFT_TOP,
+                                        format!("CPU {idx}"),
+                                        egui::FontId::proportional(11.0),
+                                        ui.visuals().weak_text_color(),
+                                    );
+                                    painter.text(
+                                        egui::pos2(rect.right() - 8.0, rect.top() + 4.0),
+                                        egui::Align2::RIGHT_TOP,
+                                        format!("{cur:.0}%"),
+                                        egui::FontId::proportional(11.0),
+                                        self.palette.cpu,
+                                    );
+                                    let graph_rect = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + 6.0, rect.top() + 20.0),
+                                        egui::pos2(rect.right() - 6.0, rect.bottom() - 4.0),
+                                    );
+                                    util::paint_mini_graph(
+                                        painter,
+                                        graph_rect,
+                                        &self.core_hist[idx],
+                                        100.0,
+                                        self.palette.cpu,
+                                        style,
+                                    );
+                                }
+                                // 論理プロセッサ表示でも右クリックで「全体的な使用率」に戻せる
+                                row_resp.context_menu(|ui| self.cpu_graph_menu(ui));
+                            }
+                        } else if let Some((ah, rh, wh, max)) = disk_dual {
+                            // 2 段構成:
+                            // 上 = アクティブな時間 (%)、下 = ディスクの転送速度 (読み取り/書き込み)
+                            let main_h = (gh * 0.62).max(80.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("アクティブな時間")
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                            let resp = util::perf_chart(
+                                ui,
+                                &ah,
+                                100.0,
+                                self.palette.mem,
+                                Vec2::new(gw, main_h),
+                                style,
+                            );
+                            graph_double_clicked |= resp.double_clicked();
+                            resp.context_menu(|ui| {
+                                Self::update_speed_menu(
                                     ui,
-                                    sel,
-                                    &engines,
-                                    true,
-                                    interval,
-                                    paused,
-                                    animation,
-                                    spline,
+                                    &mut self.interval,
+                                    &mut self.paused,
+                                    &mut self.graph_animation,
+                                    &mut self.graph_spline,
                                 )
                             });
-                    }
-                    // NPU 専用メモリの第2グラフ
-                    let mem_hist = self.npu_mem_hist.clone();
-                    let mem_max = util::nice_max(&mem_hist, &mem_hist);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("専用 NPU メモリ")
-                                .size(12.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                    let r = util::perf_dual_chart(
-                        ui,
-                        &mem_hist,
-                        &mem_hist,
-                        mem_max,
-                        self.palette.npu,
-                        self.palette.npu,
-                        Vec2::new(gw, (gh * 0.3).max(50.0)),
-                        style,
-                    );
-                    graph_double_clicked |= r.double_clicked();
-                }
-                _ => {
-                    resp.context_menu(|ui| {
-                        Self::update_speed_menu(
-                            ui,
-                            &mut self.interval,
-                            &mut self.paused,
-                            &mut self.graph_animation,
-                            &mut self.graph_spline,
-                        )
-                    });
-                }
-            }
-        }
-        ui.add_space(10.0);
-        ui.separator();
-
-        // 詳細情報 (2 列)
-        let d = &self.load;
-        let gb = util::fmt_bytes;
-        if graph_double_clicked {
-            self.graph_solo = !self.graph_solo;
-        }
-        let mut smart_open: Option<String> = None;
-        if !self.graph_solo {
-        let pal = self.palette;
-        // CPU は情報量が多いため 3 列に分散して縦長を抑える
-        let cpu_columns = self.perf_sel == PerfSel::Cpu;
-        ui.columns(if cpu_columns { 3 } else { 2 }, |cols| {
-            let (l, rest) = cols.split_first_mut().unwrap();
-            let r = rest.first_mut().unwrap();
-            l.vertical(|ui| match &self.perf_sel {
-                PerfSel::Cpu => {
-                    Self::detail_row(ui, "利用率", format!("{:.1}%", d.cpu));
-                    Self::detail_row(
-                        ui,
-                        "速度",
-                        format!("{:.2} GHz", d.cpu_freq_mhz as f64 / 1000.0),
-                    );
-                    if let Some(mhz) = d.cpu_base_mhz {
-                        Self::detail_row(ui, "基本速度", format!("{:.2} GHz", mhz as f64 / 1000.0));
-                    }
-                    Self::detail_row(
-                        ui,
-                        "温度",
-                        d.cpu_temp_c
-                            .map(|t| util::format_temp(t, self.temp_unit))
-                            .unwrap_or_else(|| "—".to_owned()),
-                    );
-                    if let Some(cores) = d.cpu_physical_cores {
-                        Self::detail_row(ui, "コア数", cores.to_string());
-                    }
-                    Self::detail_row(ui, "論理プロセッサ数", d.logical_cores.to_string());
-                }
-                PerfSel::Ram => {
-                    Self::detail_row(ui, "使用中", gb(d.mem_used));
-                    Self::detail_row(ui, "利用可能", gb(d.mem_available));
-                    if let Some(factor) = &d.mem_form_factor {
-                        Self::detail_row(ui, "フォームファクタ", factor.clone());
-                    }
-                    if let (Some(used), Some(total)) = (d.mem_slots_used, d.mem_slots_total) {
-                        Self::detail_row(ui, "スロット", format!("{used}/{total}"));
-                    }
-                    Self::detail_row(
-                        ui,
-                        "コミット済み",
-                        format!("{} / {}", gb(d.commit_used), gb(d.commit_limit)),
-                    );
-                    Self::detail_row(ui, "キャッシュ済み", gb(d.cached));
-                    Self::detail_row(ui, "ページ プール", gb(d.kernel_paged));
-                    Self::detail_row(ui, "非ページ プール", gb(d.kernel_nonpaged));
-                }
-                PerfSel::Disk(id) => {
-                    if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
-                        Self::detail_row(
-                            ui,
-                            "アクティブな時間",
-                            format!("{:.0}%", disk.active_pct),
-                        );
-                        Self::detail_row(
-                            ui,
-                            "平均応答時間",
-                            format!("{:.1} ミリ秒", disk.response_ms),
-                        );
-                        Self::detail_row(ui, "読み取り速度", util::fmt_rate(disk.read_bps));
-                        Self::detail_row(ui, "書き込み速度", util::fmt_rate(disk.write_bps));
-                        if let Some(smart) = &disk.smart {
-                            use crate::smart::SmartStatus;
-                            let health_color = match smart.status {
-                                SmartStatus::Good => pal.mem,
-                                SmartStatus::Caution => pal.warn,
-                                SmartStatus::Bad => pal.danger,
-                                SmartStatus::Unknown => ui.visuals().weak_text_color(),
-                            };
-                            Self::detail_row_colored(
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("ディスクの転送速度")
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}/秒",
+                                                util::fmt_bytes(max as u64)
+                                            ))
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    },
+                                );
+                            });
+                            let r = util::perf_dual_chart(
                                 ui,
-                                "健康状態",
-                                smart.status_text(),
-                                health_color,
+                                &rh,
+                                &wh,
+                                max,
+                                self.palette.cpu,
+                                self.palette.disk_write,
+                                Vec2::new(gw, (gh - main_h - 12.0).max(60.0)),
+                                style,
                             );
-                            if let Some(temp) = smart.temperature_c {
-                                let temp_color = if temp >= 70 {
-                                    pal.danger
-                                } else if temp >= 60 {
-                                    pal.warn
-                                } else {
-                                    pal.cpu
-                                };
-                                Self::detail_row_colored(
+                            graph_double_clicked |= r.double_clicked();
+                        } else if let Some((rh, sh, max)) = net_dual {
+                            // ネットワーク: 送信(黄) / 受信(緑) の 2 本線 (凡例付き)
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("送信 / 受信")
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}/秒",
+                                                util::fmt_bytes(max as u64)
+                                            ))
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    },
+                                );
+                            });
+                            let r = util::perf_dual_chart(
+                                ui,
+                                &rh,
+                                &sh,
+                                max,
+                                self.palette.net_recv,
+                                self.palette.net_send,
+                                Vec2::new(gw, gh),
+                                style,
+                            );
+                            graph_double_clicked |= r.double_clicked();
+                            r.context_menu(|ui| {
+                                Self::update_speed_menu(
                                     ui,
-                                    "温度",
-                                    util::format_temp(temp as f32, self.temp_unit),
-                                    temp_color,
+                                    &mut self.interval,
+                                    &mut self.paused,
+                                    &mut self.graph_animation,
+                                    &mut self.graph_spline,
+                                )
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("■ 送信")
+                                        .size(11.0)
+                                        .color(self.palette.net_send),
+                                );
+                                ui.label(
+                                    RichText::new("■ 受信")
+                                        .size(11.0)
+                                        .color(self.palette.net_recv),
+                                );
+                            });
+                        } else {
+                            let resp =
+                                util::perf_chart(ui, hist, 100.0, color, Vec2::new(gw, gh), style);
+                            graph_double_clicked |= resp.double_clicked();
+                            if self.perf_sel == PerfSel::Cpu {
+                                let label = self
+                                    .load
+                                    .cpu_temp_c
+                                    .map(|t| util::format_temp(t, self.temp_unit))
+                                    .unwrap_or_else(|| "温度 —".to_owned());
+                                util::paint_temp_overlay(
+                                    ui,
+                                    resp.rect,
+                                    &self.cpu_temp_hist,
+                                    self.palette.warn,
+                                    style,
+                                    &label,
+                                );
+                            } else if let PerfSel::Gpu(id) = &self.perf_sel {
+                                let label = self
+                                    .load
+                                    .gpus
+                                    .iter()
+                                    .position(|g| &g.id == id)
+                                    .and_then(|index| {
+                                        self.load.gpu_temps.get(index).copied().flatten()
+                                    })
+                                    .map(|t| util::format_temp(t, self.temp_unit))
+                                    .unwrap_or_else(|| "温度 —".to_owned());
+                                let hist = find_hist(&self.gpu_temp_hist, id, &empty_hist);
+                                util::paint_temp_overlay(
+                                    ui,
+                                    resp.rect,
+                                    hist,
+                                    self.palette.warn,
+                                    style,
+                                    &label,
                                 );
                             }
-                            if ui.button("SMART 詳細...").clicked() {
-                                smart_open = Some(id.clone());
+                            match &self.perf_sel {
+                                PerfSel::Cpu => {
+                                    resp.on_hover_text("右クリックでグラフの変更")
+                                        .context_menu(|ui| self.cpu_graph_menu(ui));
+                                }
+                                PerfSel::Gpu(id) => {
+                                    let engines = self
+                                        .load
+                                        .gpus
+                                        .iter()
+                                        .find(|g| &g.id == id)
+                                        .map(|g| g.engines.clone())
+                                        .unwrap_or_default();
+                                    let sel = &mut self.gpu_sel;
+                                    let interval = &mut self.interval;
+                                    let paused = &mut self.paused;
+                                    let animation = &mut self.graph_animation;
+                                    let spline = &mut self.graph_spline;
+                                    resp.on_hover_text("右クリックでグラフの変更 (エンジン種別)")
+                                        .context_menu(move |ui| {
+                                            Self::engine_graph_menu(
+                                                ui, sel, &engines, false, interval, paused,
+                                                animation, spline,
+                                            )
+                                        });
+                                    // 「専用 GPU メモリ」の第2グラフ
+                                    let mem_hist = self.gpu_mem_hist.clone();
+                                    let mem_max = util::nice_max(&mem_hist, &mem_hist);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("専用 GPU メモリ")
+                                                .size(12.0)
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(util::fmt_bytes(mem_max as u64))
+                                                        .size(11.0)
+                                                        .color(ui.visuals().weak_text_color()),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    let r = util::perf_dual_chart(
+                                        ui,
+                                        &mem_hist,
+                                        &mem_hist,
+                                        mem_max,
+                                        self.palette.gpu,
+                                        self.palette.gpu,
+                                        Vec2::new(gw, (gh * 0.3).max(50.0)),
+                                        style,
+                                    );
+                                    graph_double_clicked |= r.double_clicked();
+                                }
+                                PerfSel::Npu(id) => {
+                                    let engines = self
+                                        .load
+                                        .npus
+                                        .iter()
+                                        .find(|n| &n.id == id)
+                                        .map(|n| n.engines.clone())
+                                        .unwrap_or_default();
+                                    if !engines.is_empty() {
+                                        let sel = &mut self.npu_sel;
+                                        let interval = &mut self.interval;
+                                        let paused = &mut self.paused;
+                                        let animation = &mut self.graph_animation;
+                                        let spline = &mut self.graph_spline;
+                                        resp.on_hover_text(
+                                            "右クリックでグラフの変更 (エンジン種別)",
+                                        )
+                                        .context_menu(
+                                            move |ui| {
+                                                Self::engine_graph_menu(
+                                                    ui, sel, &engines, true, interval, paused,
+                                                    animation, spline,
+                                                )
+                                            },
+                                        );
+                                    }
+                                    // NPU 専用メモリの第2グラフ
+                                    let mem_hist = self.npu_mem_hist.clone();
+                                    let mem_max = util::nice_max(&mem_hist, &mem_hist);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("専用 NPU メモリ")
+                                                .size(12.0)
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    });
+                                    let r = util::perf_dual_chart(
+                                        ui,
+                                        &mem_hist,
+                                        &mem_hist,
+                                        mem_max,
+                                        self.palette.npu,
+                                        self.palette.npu,
+                                        Vec2::new(gw, (gh * 0.3).max(50.0)),
+                                        style,
+                                    );
+                                    graph_double_clicked |= r.double_clicked();
+                                }
+                                _ => {
+                                    resp.context_menu(|ui| {
+                                        Self::update_speed_menu(
+                                            ui,
+                                            &mut self.interval,
+                                            &mut self.paused,
+                                            &mut self.graph_animation,
+                                            &mut self.graph_spline,
+                                        )
+                                    });
+                                }
                             }
                         }
-                    }
-                }
-                PerfSel::Gpu(id) => {
-                    if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
-                        Self::detail_row(ui, "使用率", format!("{:.1}%", g.usage));
-                        let gpu_temp = d
-                            .gpus
-                            .iter()
-                            .position(|x| &x.id == id)
-                            .and_then(|index| d.gpu_temps.get(index).copied().flatten());
-                        Self::detail_row(
-                            ui,
-                            "温度",
-                            gpu_temp
-                                .map(|t| util::format_temp(t, self.temp_unit))
-                                .unwrap_or_else(|| "—".to_owned()),
-                        );
-                        Self::detail_row(
-                            ui,
-                            "専用 GPU メモリ",
-                            format!("{} / {}", gb(g.mem_used), gb(g.mem_total)),
-                        );
-                        Self::detail_row(
-                            ui,
-                            "共有 GPU メモリ",
-                            format!("{} / {}", gb(d.gpu_shared), gb(d.mem_total)),
-                        );
-                        Self::detail_row(ui, "専用メモリ使用", gb(d.gpu_dedicated));
-                    }
-                }
-                PerfSel::Npu(id) => {
-                    let n = d.npus.iter().find(|x| &x.id == id);
-                    Self::detail_row(
-                        ui,
-                        "使用率",
-                        format!("{:.1}%", n.map(|n| n.usage).unwrap_or(0.0)),
-                    );
-                    Self::detail_row(ui, "専用 NPU メモリ", gb(d.npu_dedicated));
-                    Self::detail_row(ui, "共有 NPU メモリ", gb(d.npu_shared));
-                    Self::detail_row(
-                        ui,
-                        "状態",
-                        if d.npu_available {
-                            "計測中"
-                        } else if d.npu_device_present {
-                            "搭載済み・使用率取得不可"
-                        } else {
-                            "非搭載"
-                        },
-                    );
-                }
-                PerfSel::Net(id) => {
-                    if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
-                        Self::detail_row(ui, "アダプター名", a.label.clone());
-                        Self::detail_row(ui, "説明", a.description.clone());
-                        let speed = a.link_speed_bps as f64 / 1_000_000.0;
-                        Self::detail_row(
-                            ui,
-                            "帯域幅",
-                            if speed >= 1000.0 {
-                                format!("{:.1} Gbps", speed / 1000.0)
-                            } else {
-                                format!("{speed:.1} Mbps")
-                            },
-                        );
-                        if a.is_wifi {
-                            Self::detail_row(
-                                ui,
-                                "SSID",
-                                if a.ssid.is_empty() {
-                                    "—".to_owned()
-                                } else {
-                                    a.ssid.clone()
-                                },
-                            );
-                            Self::detail_row(
-                                ui,
-                                "規格",
-                                a.wifi_standard.clone().unwrap_or_else(|| "—".to_owned()),
-                            );
-                            Self::detail_row(
-                                ui,
-                                "信号強度",
-                                match a.signal_dbm {
-                                    Some(dbm) => format!("約 {dbm} dBm"),
-                                    None => "—".to_owned(),
-                                },
-                            );
-                            Self::detail_row(
-                                ui,
-                                "信号品質",
-                                format!("{}%", a.signal_pct),
-                            );
-                        } else {
-                            Self::detail_row(ui, "状態", a.status.clone());
-                        }
-                    }
-                }
-            });
-            r.vertical(|ui| match &self.perf_sel {
-                PerfSel::Cpu => {
-                    if let Some(v) = d.cpu_virtualization {
-                        Self::detail_row(
-                            ui,
-                            "仮想化",
-                            if v { "有効" } else { "無効" }.to_owned(),
-                        );
-                    }
-                    for (label, bytes) in &d.cpu_caches {
-                        Self::detail_row(ui, label, util::fmt_bytes(*bytes));
-                    }
-                }
-                PerfSel::Ram => {
-                    Self::detail_row(ui, "合計 (物理)", gb(d.mem_total));
-                    Self::detail_row(ui, "プロセス数", d.processes.to_string());
-                }
-                PerfSel::Disk(id) => {
-                    if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
-                        Self::detail_row(ui, "容量", gb(disk.total));
-                        Self::detail_row(ui, "フォーマット済み", gb(disk.total));
-                        let system = disk.letters.iter().any(|l| l == "C");
-                        Self::detail_row(
-                            ui,
-                            "システム ディスク",
-                            if system { "はい" } else { "いいえ" },
-                        );
-                        Self::detail_row(
-                            ui,
-                            "ページ ファイル",
-                            if system { "はい" } else { "いいえ" },
-                        );
-                        Self::detail_row(ui, "種類", disk.type_label.clone());
-                        Self::detail_row(ui, "空き容量", gb(disk.free));
-                    }
-                }
-                PerfSel::Gpu(id) => {
-                    if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
-                        Self::detail_row(ui, "モデル", g.model.clone());
-                        let top = g.engines.first();
-                        Self::detail_row(
-                            ui,
-                            "最も使用された GPU エンジン",
-                            match top {
-                                Some((k, v)) => {
-                                    format!("{} ({v:.1}%)", crate::perf::engine_display_name(k))
-                                }
-                                None => "—".to_owned(),
-                            },
-                        );
-                    }
-                }
-                PerfSel::Npu(id) => {
-                    let has_counter = d
-                        .npus
-                        .iter()
-                        .find(|x| &x.id == id)
-                        .map(|n| !n.engines.is_empty())
-                        .unwrap_or(false);
-                    Self::detail_row(
-                        ui,
-                        "カウンタ",
-                        if has_counter {
-                            "NPU Engine"
-                        } else if d.npu_device_present {
-                            "未提供 (デバイスは搭載済み)"
-                        } else {
-                            "—"
-                        },
-                    );
-                }
-                PerfSel::Net(id) => {
-                    if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
-                        Self::detail_row(ui, "送信", util::fmt_rate(a.sent_bps));
-                        Self::detail_row(ui, "受信", util::fmt_rate(a.recv_bps));
-                        Self::detail_row(ui, "状態", a.status.clone());
-                        Self::detail_row(
-                            ui,
-                            "ローカル IPv4",
-                            if a.ipv4_local.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                a.ipv4_local.join(", ")
-                            },
-                        );
-                        Self::detail_row(
-                            ui,
-                            "グローバル IPv4",
-                            if a.ipv4_global.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                a.ipv4_global.join(", ")
-                            },
-                        );
-                        Self::detail_row(
-                            ui,
-                            "ローカル IPv6",
-                            if a.ipv6_local.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                a.ipv6_local.join(", ")
-                            },
-                        );
-                        Self::detail_row(
-                            ui,
-                            "グローバル IPv6",
-                            if a.ipv6_global.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                a.ipv6_global.join(", ")
-                            },
-                        );
+                        ui.add_space(10.0);
+                        ui.separator();
 
-                    }
-                }
+                        // 詳細情報 (2 列)
+                        let d = &self.load;
+                        let gb = util::fmt_bytes;
+                        if graph_double_clicked {
+                            self.graph_solo = !self.graph_solo;
+                        }
+                        let mut smart_open: Option<String> = None;
+                        if !self.graph_solo {
+                            let pal = self.palette;
+                            // CPU は情報量が多いため 3 列に分散して縦長を抑える
+                            let cpu_columns = self.perf_sel == PerfSel::Cpu;
+                            ui.columns(if cpu_columns { 3 } else { 2 }, |cols| {
+                                let (l, rest) = cols.split_first_mut().unwrap();
+                                let r = rest.first_mut().unwrap();
+                                l.vertical(|ui| match &self.perf_sel {
+                                    PerfSel::Cpu => {
+                                        Self::detail_row(ui, "利用率", format!("{:.1}%", d.cpu));
+                                        Self::detail_row(
+                                            ui,
+                                            "速度",
+                                            format!("{:.2} GHz", d.cpu_freq_mhz as f64 / 1000.0),
+                                        );
+                                        if let Some(mhz) = d.cpu_base_mhz {
+                                            Self::detail_row(
+                                                ui,
+                                                "基本速度",
+                                                format!("{:.2} GHz", mhz as f64 / 1000.0),
+                                            );
+                                        }
+                                        Self::detail_row(
+                                            ui,
+                                            "温度",
+                                            d.cpu_temp_c
+                                                .map(|t| util::format_temp(t, self.temp_unit))
+                                                .unwrap_or_else(|| "—".to_owned()),
+                                        );
+                                        if let Some(cores) = d.cpu_physical_cores {
+                                            Self::detail_row(ui, "コア数", cores.to_string());
+                                        }
+                                        Self::detail_row(
+                                            ui,
+                                            "論理プロセッサ数",
+                                            d.logical_cores.to_string(),
+                                        );
+                                    }
+                                    PerfSel::Ram => {
+                                        Self::detail_row(ui, "使用中", gb(d.mem_used));
+                                        Self::detail_row(ui, "利用可能", gb(d.mem_available));
+                                        if let Some(factor) = &d.mem_form_factor {
+                                            Self::detail_row(
+                                                ui,
+                                                "フォームファクタ",
+                                                factor.clone(),
+                                            );
+                                        }
+                                        if let (Some(used), Some(total)) =
+                                            (d.mem_slots_used, d.mem_slots_total)
+                                        {
+                                            Self::detail_row(
+                                                ui,
+                                                "スロット",
+                                                format!("{used}/{total}"),
+                                            );
+                                        }
+                                        Self::detail_row(
+                                            ui,
+                                            "コミット済み",
+                                            format!(
+                                                "{} / {}",
+                                                gb(d.commit_used),
+                                                gb(d.commit_limit)
+                                            ),
+                                        );
+                                        Self::detail_row(ui, "キャッシュ済み", gb(d.cached));
+                                        Self::detail_row(ui, "ページ プール", gb(d.kernel_paged));
+                                        Self::detail_row(
+                                            ui,
+                                            "非ページ プール",
+                                            gb(d.kernel_nonpaged),
+                                        );
+                                    }
+                                    PerfSel::Disk(id) => {
+                                        if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
+                                            Self::detail_row(
+                                                ui,
+                                                "アクティブな時間",
+                                                format!("{:.0}%", disk.active_pct),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "平均応答時間",
+                                                format!("{:.1} ミリ秒", disk.response_ms),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "読み取り速度",
+                                                util::fmt_rate(disk.read_bps),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "書き込み速度",
+                                                util::fmt_rate(disk.write_bps),
+                                            );
+                                            if let Some(smart) = &disk.smart {
+                                                use crate::smart::SmartStatus;
+                                                let health_color = match smart.status {
+                                                    SmartStatus::Good => pal.mem,
+                                                    SmartStatus::Caution => pal.warn,
+                                                    SmartStatus::Bad => pal.danger,
+                                                    SmartStatus::Unknown => {
+                                                        ui.visuals().weak_text_color()
+                                                    }
+                                                };
+                                                Self::detail_row_colored(
+                                                    ui,
+                                                    "健康状態",
+                                                    smart.status_text(),
+                                                    health_color,
+                                                );
+                                                if let Some(temp) = smart.temperature_c {
+                                                    let temp_color = if temp >= 70 {
+                                                        pal.danger
+                                                    } else if temp >= 60 {
+                                                        pal.warn
+                                                    } else {
+                                                        pal.cpu
+                                                    };
+                                                    Self::detail_row_colored(
+                                                        ui,
+                                                        "温度",
+                                                        util::format_temp(
+                                                            temp as f32,
+                                                            self.temp_unit,
+                                                        ),
+                                                        temp_color,
+                                                    );
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        self.remote_source.is_empty(),
+                                                        egui::Button::new("SMART 詳細..."),
+                                                    )
+                                                    .on_disabled_hover_text(
+                                                        "リモート表示中は SMART 詳細を開けません",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    smart_open = Some(id.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    PerfSel::Gpu(id) => {
+                                        if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
+                                            Self::detail_row(
+                                                ui,
+                                                "使用率",
+                                                format!("{:.1}%", g.usage),
+                                            );
+                                            let gpu_temp =
+                                                d.gpus.iter().position(|x| &x.id == id).and_then(
+                                                    |index| {
+                                                        d.gpu_temps.get(index).copied().flatten()
+                                                    },
+                                                );
+                                            Self::detail_row(
+                                                ui,
+                                                "温度",
+                                                gpu_temp
+                                                    .map(|t| util::format_temp(t, self.temp_unit))
+                                                    .unwrap_or_else(|| "—".to_owned()),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "専用 GPU メモリ",
+                                                format!("{} / {}", gb(g.mem_used), gb(g.mem_total)),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "共有 GPU メモリ",
+                                                format!(
+                                                    "{} / {}",
+                                                    gb(d.gpu_shared),
+                                                    gb(d.mem_total)
+                                                ),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "専用メモリ使用",
+                                                gb(d.gpu_dedicated),
+                                            );
+                                        }
+                                    }
+                                    PerfSel::Npu(id) => {
+                                        let n = d.npus.iter().find(|x| &x.id == id);
+                                        Self::detail_row(
+                                            ui,
+                                            "使用率",
+                                            format!("{:.1}%", n.map(|n| n.usage).unwrap_or(0.0)),
+                                        );
+                                        Self::detail_row(
+                                            ui,
+                                            "専用 NPU メモリ",
+                                            gb(d.npu_dedicated),
+                                        );
+                                        Self::detail_row(ui, "共有 NPU メモリ", gb(d.npu_shared));
+                                        Self::detail_row(
+                                            ui,
+                                            "状態",
+                                            if d.npu_available {
+                                                "計測中"
+                                            } else if d.npu_device_present {
+                                                "搭載済み・使用率取得不可"
+                                            } else {
+                                                "非搭載"
+                                            },
+                                        );
+                                    }
+                                    PerfSel::Net(id) => {
+                                        if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
+                                            Self::detail_row(ui, "アダプター名", a.label.clone());
+                                            Self::detail_row(ui, "説明", a.description.clone());
+                                            let speed = a.link_speed_bps as f64 / 1_000_000.0;
+                                            Self::detail_row(
+                                                ui,
+                                                "帯域幅",
+                                                if speed >= 1000.0 {
+                                                    format!("{:.1} Gbps", speed / 1000.0)
+                                                } else {
+                                                    format!("{speed:.1} Mbps")
+                                                },
+                                            );
+                                            if a.is_wifi {
+                                                Self::detail_row(
+                                                    ui,
+                                                    "SSID",
+                                                    if a.ssid.is_empty() {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        a.ssid.clone()
+                                                    },
+                                                );
+                                                Self::detail_row(
+                                                    ui,
+                                                    "規格",
+                                                    a.wifi_standard
+                                                        .clone()
+                                                        .unwrap_or_else(|| "—".to_owned()),
+                                                );
+                                                Self::detail_row(
+                                                    ui,
+                                                    "信号強度",
+                                                    match a.signal_dbm {
+                                                        Some(dbm) => format!("約 {dbm} dBm"),
+                                                        None => "—".to_owned(),
+                                                    },
+                                                );
+                                                Self::detail_row(
+                                                    ui,
+                                                    "信号品質",
+                                                    format!("{}%", a.signal_pct),
+                                                );
+                                            } else {
+                                                Self::detail_row(ui, "状態", a.status.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                                r.vertical(|ui| match &self.perf_sel {
+                                    PerfSel::Cpu => {
+                                        if let Some(v) = d.cpu_virtualization {
+                                            Self::detail_row(
+                                                ui,
+                                                "仮想化",
+                                                if v { "有効" } else { "無効" }.to_owned(),
+                                            );
+                                        }
+                                        for (label, bytes) in &d.cpu_caches {
+                                            Self::detail_row(ui, label, util::fmt_bytes(*bytes));
+                                        }
+                                    }
+                                    PerfSel::Ram => {
+                                        Self::detail_row(ui, "合計 (物理)", gb(d.mem_total));
+                                        Self::detail_row(ui, "プロセス数", d.processes.to_string());
+                                    }
+                                    PerfSel::Disk(id) => {
+                                        if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
+                                            Self::detail_row(ui, "容量", gb(disk.total));
+                                            Self::detail_row(
+                                                ui,
+                                                "フォーマット済み",
+                                                gb(disk.total),
+                                            );
+                                            let system = disk.letters.iter().any(|l| l == "C");
+                                            Self::detail_row(
+                                                ui,
+                                                "システム ディスク",
+                                                if system { "はい" } else { "いいえ" },
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "ページ ファイル",
+                                                if system { "はい" } else { "いいえ" },
+                                            );
+                                            Self::detail_row(ui, "種類", disk.type_label.clone());
+                                            Self::detail_row(ui, "空き容量", gb(disk.free));
+                                        }
+                                    }
+                                    PerfSel::Gpu(id) => {
+                                        if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
+                                            Self::detail_row(ui, "モデル", g.model.clone());
+                                            let top = g.engines.first();
+                                            Self::detail_row(
+                                                ui,
+                                                "最も使用された GPU エンジン",
+                                                match top {
+                                                    Some((k, v)) => {
+                                                        format!(
+                                                            "{} ({v:.1}%)",
+                                                            crate::perf::engine_display_name(k)
+                                                        )
+                                                    }
+                                                    None => "—".to_owned(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    PerfSel::Npu(id) => {
+                                        let has_counter = d
+                                            .npus
+                                            .iter()
+                                            .find(|x| &x.id == id)
+                                            .map(|n| !n.engines.is_empty())
+                                            .unwrap_or(false);
+                                        Self::detail_row(
+                                            ui,
+                                            "カウンタ",
+                                            if has_counter {
+                                                "NPU Engine"
+                                            } else if d.npu_device_present {
+                                                "未提供 (デバイスは搭載済み)"
+                                            } else {
+                                                "—"
+                                            },
+                                        );
+                                    }
+                                    PerfSel::Net(id) => {
+                                        if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
+                                            Self::detail_row(
+                                                ui,
+                                                "送信",
+                                                util::fmt_rate(a.sent_bps),
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "受信",
+                                                util::fmt_rate(a.recv_bps),
+                                            );
+                                            Self::detail_row(ui, "状態", a.status.clone());
+                                            Self::detail_row(
+                                                ui,
+                                                "ローカル IPv4",
+                                                if a.ipv4_local.is_empty() {
+                                                    "—".to_owned()
+                                                } else {
+                                                    a.ipv4_local.join(", ")
+                                                },
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "グローバル IPv4",
+                                                if a.ipv4_global.is_empty() {
+                                                    "—".to_owned()
+                                                } else {
+                                                    a.ipv4_global.join(", ")
+                                                },
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "ローカル IPv6",
+                                                if a.ipv6_local.is_empty() {
+                                                    "—".to_owned()
+                                                } else {
+                                                    a.ipv6_local.join(", ")
+                                                },
+                                            );
+                                            Self::detail_row(
+                                                ui,
+                                                "グローバル IPv6",
+                                                if a.ipv6_global.is_empty() {
+                                                    "—".to_owned()
+                                                } else {
+                                                    a.ipv6_global.join(", ")
+                                                },
+                                            );
+                                        }
+                                    }
+                                });
+                                if cpu_columns && rest.len() > 1 {
+                                    rest[1].vertical(|ui| {
+                                        Self::detail_row(ui, "プロセス数", d.processes.to_string());
+                                        Self::detail_row(ui, "スレッド数", d.threads.to_string());
+                                        Self::detail_row(ui, "ハンドル数", d.handles.to_string());
+                                        let s = d.uptime_secs;
+                                        Self::detail_row(
+                                            ui,
+                                            "稼働時間",
+                                            format!(
+                                                "{}:{:02}:{:02}:{:02}",
+                                                s / 86400,
+                                                s / 3600 % 24,
+                                                s / 60 % 60,
+                                                s % 60
+                                            ),
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                        if let Some(id) = smart_open {
+                            // 開いた瞬間の最新 SMART を取得してから表示する
+                            if self.remote_source.is_empty() {
+                                self.refresh_smart(&id);
+                                self.smart_dialog_disk = Some(id);
+                            }
+                        }
+                        content_h = ui.min_rect().height();
+                    });
             });
-            if cpu_columns && rest.len() > 1 {
-                rest[1].vertical(|ui| {
-                    Self::detail_row(ui, "プロセス数", d.processes.to_string());
-                    Self::detail_row(ui, "スレッド数", d.threads.to_string());
-                    Self::detail_row(ui, "ハンドル数", d.handles.to_string());
-                    let s = d.uptime_secs;
-                    Self::detail_row(
-                        ui,
-                        "稼働時間",
-                        format!(
-                            "{}:{:02}:{:02}:{:02}",
-                            s / 86400,
-                            s / 3600 % 24,
-                            s / 60 % 60,
-                            s % 60
-                        ),
-                    );
-                });
-            }
-        });
-        }
-        if let Some(id) = smart_open {
-            // 開いた瞬間の最新 SMART を取得してから表示する
-            self.refresh_smart(&id);
-            self.smart_dialog_disk = Some(id);
-        }
-        content_h = ui.min_rect().height();
-        });
-        });
         // 実測に基づき予約高さを補正 (数フレームで収まりに収束する)
         if content_h > 0.0 {
             // フレーム上下の余白 24px を含めて判定する
             let diff = content_h + 24.0 - viewport_h;
             if diff > 0.5 {
-                self.perf_overhead = (self.perf_overhead + diff.min(48.0))
-                    .min((viewport_h - 80.0).max(80.0));
+                self.perf_overhead =
+                    (self.perf_overhead + diff.min(48.0)).min((viewport_h - 80.0).max(80.0));
             } else if diff < -60.0 {
                 self.perf_overhead = (self.perf_overhead - 8.0).max(260.0);
             }
@@ -3080,8 +3586,7 @@ impl MiniTaskApp {
         {
             return;
         }
-        let uv_full =
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let uv_full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         match fit {
             1 => {
                 // 画面を覆うように拡大し、はみ出した部分を切り抜く
@@ -3150,7 +3655,10 @@ impl MiniTaskApp {
             } else {
                 path.clone()
             };
-            entry_icons.insert(entry.name.clone(), self.icon_cache.get(ui.ctx(), &key, &path));
+            entry_icons.insert(
+                entry.name.clone(),
+                self.icon_cache.get(ui.ctx(), &key, &path),
+            );
         }
         TableBuilder::new(ui)
             .striped(true)
@@ -3179,7 +3687,8 @@ impl MiniTaskApp {
                 for entry in entries {
                     body.row(26.0, |mut row| {
                         row.col(|ui| {
-                            if let Some(tex) = entry_icons.get(&entry.name).and_then(|t| t.as_ref()) {
+                            if let Some(tex) = entry_icons.get(&entry.name).and_then(|t| t.as_ref())
+                            {
                                 icon::paint(ui, tex);
                             }
                             ui.label(&entry.name);
@@ -3201,13 +3710,13 @@ impl MiniTaskApp {
                                         Err(e) => self.notify(format!("切替失敗: {e}")),
                                     }
                                 }
-                                ui.label(
-                                    RichText::new(if on { "有効" } else { "無効" }).color(if on {
+                                ui.label(RichText::new(if on { "有効" } else { "無効" }).color(
+                                    if on {
                                         self.palette.secondary
                                     } else {
                                         ui.visuals().weak_text_color()
-                                    }),
-                                );
+                                    },
+                                ));
                             });
                         });
                         row.col(|ui| {
@@ -3229,10 +3738,7 @@ impl MiniTaskApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("プロセス: {}", self.rows.len()))
-                    .size(12.0),
-            );
+            ui.label(RichText::new(format!("プロセス: {}", self.rows.len())).size(12.0));
             ui.separator();
             match &self.net {
                 Some(session) if session.is_alive() => {
@@ -3332,7 +3838,9 @@ impl MiniTaskApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(340.0);
-                    ui.label(format!("「{name}」(PID {pid}) とその子孫プロセスすべてを強制終了しますか？"));
+                    ui.label(format!(
+                        "「{name}」(PID {pid}) とその子孫プロセスすべてを強制終了しますか？"
+                    ));
                     ui.label(
                         RichText::new("対象プロセスが起動したすべての子プロセスも終了します。")
                             .small()
@@ -3368,7 +3876,10 @@ impl MiniTaskApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(340.0);
-                    ui.label(format!("「{}」をスタートアップから削除しますか？", entry.name));
+                    ui.label(format!(
+                        "「{}」をスタートアップから削除しますか？",
+                        entry.name
+                    ));
                     ui.label(
                         RichText::new("レジストリ値またはファイルが削除されます。")
                             .small()
@@ -3422,6 +3933,12 @@ impl MiniTaskApp {
             let mut page = self.settings_page;
             let mut dark_colors = self.saved_settings.dark_colors;
             let mut light_colors = self.saved_settings.light_colors;
+            let mut remote_enabled = self.remote_enabled;
+            let mut remote_lan = self.remote_lan;
+            let mut remote_port = self.remote_port;
+            let mut remote_token = self.remote_token.clone();
+            let mut remote_targets = self.remote_targets.clone();
+            let mut remote_draft = self.remote_draft.clone();
             let ifeo_active = integration::is_replace_active();
 
             egui::Window::new("設定")
@@ -3437,6 +3954,7 @@ impl MiniTaskApp {
                         ui.selectable_value(&mut page, 1, "グラフと更新間隔");
                         ui.selectable_value(&mut page, 2, "動作");
                         ui.selectable_value(&mut page, 3, "システム統合");
+                        ui.selectable_value(&mut page, 4, "リモート");
                     });
                     ui.separator();
                     egui::ScrollArea::vertical()
@@ -3585,7 +4103,7 @@ impl MiniTaskApp {
                                 ui.radio_value(&mut temp_unit, 1, "華氏 (°F)");
                             });
                         }
-                        _ => {
+                        3 => {
                             ui.label(RichText::new("タスクトレイ").strong());
                             ui.checkbox(&mut tray_icon, "タスクトレイにアイコンを常駐する");
                             ui.checkbox(&mut close_to_tray, "閉じるボタンでトレイに格納する")
@@ -3691,6 +4209,269 @@ impl MiniTaskApp {
                                 );
                             }
                         }
+                        _ => {
+                            ui.label(RichText::new("この PC を公開").strong());
+                            ui.checkbox(
+                                &mut remote_enabled,
+                                "パフォーマンス情報を公開する（読み取り専用）",
+                            )
+                            .on_hover_text(
+                                "相手 PC の MiniTask から、この PC のパフォーマンスタブを表示できます",
+                            );
+                            ui.add_enabled_ui(remote_enabled, |ui| {
+                                ui.checkbox(&mut remote_lan, "LAN からの接続を許可する")
+                                    .on_hover_text(
+                                        "OFF の場合はこの PC (127.0.0.1) からのみ接続できます",
+                                    );
+                                ui.horizontal(|ui| {
+                                    ui.label("ポート:");
+                                    let mut port_value = remote_port as u32;
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut port_value)
+                                                .range(1024..=65535)
+                                                .speed(1.0),
+                                        )
+                                        .changed()
+                                    {
+                                        remote_port = port_value as u16;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("トークン:");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut remote_token)
+                                                .desired_width(300.0),
+                                        )
+                                        .changed()
+                                    {
+                                        remote_token.retain(|c| c.is_ascii_graphic());
+                                    }
+                                    if ui.button("コピー").clicked() {
+                                        ui.ctx().copy_text(remote_token.clone());
+                                    }
+                                    if ui.button("再生成").clicked() {
+                                        match crate::remote::generate_token() {
+                                            Ok(token) => remote_token = token,
+                                            Err(e) => self.remote_form_msg = Some(e),
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "接続先の MiniTask に同じトークンを入力してください。",
+                                    )
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                            let status = self.host.status();
+                            let (status_color, status_text) = match &status {
+                                crate::remote::HostStatus::Listening(_) => {
+                                    (self.palette.mem, status.label())
+                                }
+                                crate::remote::HostStatus::Error(_) => {
+                                    (self.palette.danger, status.label())
+                                }
+                                crate::remote::HostStatus::Stopped => {
+                                    (ui.visuals().weak_text_color(), status.label())
+                                }
+                            };
+                            ui.label(
+                                RichText::new(format!("待受: {status_text}")).color(status_color),
+                            );
+                            if remote_lan {
+                                if let Some(ip) = &self.remote_local_ip {
+                                    ui.label(format!("この PC のアドレス: {ip}:{remote_port}"));
+                                } else {
+                                    ui.label(
+                                        RichText::new("IPv4 アドレスを取得できませんでした")
+                                            .color(self.palette.warn),
+                                    );
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Windows ファイアウォールに規則を追加")
+                                    .clicked()
+                                {
+                                    self.start_firewall_rule(remote_port);
+                                }
+                                if let Some(msg) = &self.remote_fw_msg {
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                }
+                            });
+                            ui.label(
+                                RichText::new("公開設定は設定画面を閉じたときに反映されます。")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "平文 HTTP です。信頼できる LAN または VPN 内でのみ使用してください。",
+                                )
+                                .small()
+                                .color(self.palette.warn),
+                            );
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.label(RichText::new("接続先").strong());
+                            if remote_targets.is_empty() {
+                                ui.label(
+                                    RichText::new("接続先がまだありません。")
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                            let mut remove = None;
+                            let mut edit = None;
+                            let mut test = None;
+                            for (index, target) in remote_targets.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!(
+                                        "{} — {}:{}",
+                                        target.name, target.host, target.port
+                                    ));
+                                    if ui.button("テスト").clicked() {
+                                        test = Some(target.clone());
+                                    }
+                                    if ui.button("編集").clicked() {
+                                        edit = Some(index);
+                                    }
+                                    if ui.button("削除").clicked() {
+                                        remove = Some(index);
+                                    }
+                                });
+                            }
+                            if let Some(index) = remove {
+                                if index < remote_targets.len() {
+                                    remote_targets.remove(index);
+                                }
+                            }
+                            if let Some(index) = edit {
+                                if let Some(target) = remote_targets.get(index) {
+                                    remote_draft = RemoteDraft {
+                                        edit: Some(index),
+                                        name: target.name.clone(),
+                                        host: target.host.clone(),
+                                        port: target.port.to_string(),
+                                        token: target.token.clone(),
+                                    };
+                                }
+                            }
+                            if let Some(target) = test {
+                                self.start_remote_test(target);
+                            }
+                            if self.remote_test_busy {
+                                ui.label("接続を確認しています...");
+                            }
+                            if let Some((name, result)) = &self.remote_test {
+                                match result {
+                                    Ok((info, rtt)) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{name}: 接続 OK — {} (v{}, {} ms)",
+                                                info.host, info.app_version, rtt
+                                            ))
+                                            .color(self.palette.mem),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        ui.label(
+                                            RichText::new(format!("{name}: {e}"))
+                                                .color(self.palette.danger),
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(if remote_draft.edit.is_some() {
+                                    "接続先を編集"
+                                } else {
+                                    "接続先を追加"
+                                })
+                                .strong(),
+                            );
+                            egui::Grid::new("remote_target_form")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("名前");
+                                    ui.text_edit_singleline(&mut remote_draft.name);
+                                    ui.end_row();
+                                    ui.label("ホスト名 / IP");
+                                    ui.text_edit_singleline(&mut remote_draft.host);
+                                    ui.end_row();
+                                    ui.label("ポート");
+                                    ui.text_edit_singleline(&mut remote_draft.port);
+                                    ui.end_row();
+                                    ui.label("トークン");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut remote_draft.token)
+                                            .desired_width(280.0),
+                                    );
+                                    ui.end_row();
+                                });
+                            ui.horizontal(|ui| {
+                                let save_label = if remote_draft.edit.is_some() {
+                                    "保存"
+                                } else {
+                                    "追加"
+                                };
+                                if ui.button(save_label).clicked() {
+                                    let port = remote_draft
+                                        .port
+                                        .trim()
+                                        .parse::<u16>()
+                                        .unwrap_or(0);
+                                    let target = RemoteTarget {
+                                        name: remote_draft.name.trim().to_owned(),
+                                        host: remote_draft.host.trim().to_owned(),
+                                        port,
+                                        token: remote_draft.token.trim().to_owned(),
+                                    };
+                                    match target.validate() {
+                                        Ok(()) => {
+                                            self.remote_form_msg = None;
+                                            if let Some(index) = remote_draft.edit {
+                                                if index < remote_targets.len() {
+                                                    remote_targets[index] = target;
+                                                }
+                                            } else if remote_targets
+                                                .iter()
+                                                .any(|t| t.name == target.name)
+                                            {
+                                                self.remote_form_msg = Some(format!(
+                                                    "同じ名前の接続先があります: {}",
+                                                    target.name
+                                                ));
+                                            } else {
+                                                remote_targets.push(target);
+                                            }
+                                            remote_draft = RemoteDraft::default();
+                                        }
+                                        Err(e) => self.remote_form_msg = Some(e),
+                                    }
+                                }
+                                if remote_draft.edit.is_some() && ui.button("キャンセル").clicked()
+                                {
+                                    remote_draft = RemoteDraft::default();
+                                }
+                            });
+                            if let Some(msg) = &self.remote_form_msg {
+                                ui.label(
+                                    RichText::new(msg).small().color(self.palette.danger),
+                                );
+                            }
+                        }
                     });
                 });
 
@@ -3721,10 +4502,7 @@ impl MiniTaskApp {
                         );
                         ui.add_space(4.0);
                         ui.group(|ui| {
-                            ui.label(
-                                RichText::new(&self.font_picker_preview)
-                                    .size(18.0),
-                            );
+                            ui.label(RichText::new(&self.font_picker_preview).size(18.0));
                         });
                         ui.add_space(6.0);
                         ui.separator();
@@ -3745,9 +4523,7 @@ impl MiniTaskApp {
                             .max_height(220.0)
                             .show(ui, |ui| {
                                 for name in families {
-                                    if !query.is_empty()
-                                        && !name.to_lowercase().contains(&query)
-                                    {
+                                    if !query.is_empty() && !name.to_lowercase().contains(&query) {
                                         continue;
                                     }
                                     let selected = font_family == name;
@@ -3802,6 +4578,65 @@ impl MiniTaskApp {
             self.saved_settings.dark_colors = dark_colors;
             self.saved_settings.light_colors = light_colors;
             self.palette = if dark { dark_colors } else { light_colors };
+            let host_changed = remote_enabled != self.remote_enabled
+                || remote_lan != self.remote_lan
+                || remote_port != self.remote_port
+                || remote_token != self.remote_token;
+            self.remote_enabled = remote_enabled;
+            self.remote_lan = remote_lan;
+            self.remote_port = remote_port;
+            self.remote_token = remote_token;
+            self.remote_targets = remote_targets;
+            self.remote_draft = remote_draft;
+            // ポート入力中に何度も再バインドしないよう、ページを離れたか閉じたときだけ反映する
+            if host_changed {
+                self.remote_host_dirty = true;
+            }
+            if self.remote_host_dirty && (!open || page != 4) {
+                if self.remote_token.is_empty() {
+                    self.remote_token = crate::remote::generate_token().unwrap_or_default();
+                }
+                self.host.apply(HostConfig {
+                    enabled: self.remote_enabled,
+                    lan: self.remote_lan,
+                    port: self.remote_port,
+                    token: self.remote_token.clone(),
+                });
+                self.remote_host_dirty = false;
+            }
+            // 表示中の接続先が削除・変更されていたら追従する
+            if !self.remote_source.is_empty() {
+                match self
+                    .remote_targets
+                    .iter()
+                    .find(|t| t.name == self.remote_source)
+                    .cloned()
+                {
+                    None => self.select_remote_source(ctx, String::new()),
+                    Some(target) => {
+                        let changed = self
+                            .remote_client
+                            .as_ref()
+                            .map(|c| c.target() != &target)
+                            .unwrap_or(true);
+                        if changed {
+                            self.remote_client = None;
+                            self.remote_last_seq = 0;
+                            self.clear_history();
+                            let client = RemoteClient::start(
+                                ctx.clone(),
+                                target,
+                                self.interval,
+                                self.paused,
+                            );
+                            self.remote_sent_interval = self.interval;
+                            self.remote_sent_paused = self.paused;
+                            self.remote_client = Some(client);
+                            self.load = SysLoad::default();
+                        }
+                    }
+                }
+            }
             self.interval = interval;
             self.graph_animation = anim;
             self.graph_spline = spline;
@@ -3819,20 +4654,19 @@ impl MiniTaskApp {
             }
             if replace != self.replace_taskmgr {
                 match std::env::current_exe() {
-                    Ok(exe) => match integration::set_replace_taskmgr(
-                        replace,
-                        &exe.to_string_lossy(),
-                    ) {
-                        Ok(()) => {
-                            self.replace_taskmgr = replace;
-                            self.notify(if replace {
-                                "タスクマネージャーの代わりに MiniTask を起動します"
-                            } else {
-                                "タスクマネージャーの置換を解除しました"
-                            });
+                    Ok(exe) => {
+                        match integration::set_replace_taskmgr(replace, &exe.to_string_lossy()) {
+                            Ok(()) => {
+                                self.replace_taskmgr = replace;
+                                self.notify(if replace {
+                                    "タスクマネージャーの代わりに MiniTask を起動します"
+                                } else {
+                                    "タスクマネージャーの置換を解除しました"
+                                });
+                            }
+                            Err(e) => self.notify(format!("置換の切替に失敗: {e}")),
                         }
-                        Err(e) => self.notify(format!("置換の切替に失敗: {e}")),
-                    },
+                    }
                     Err(e) => self.notify(e.to_string()),
                 }
             }
@@ -3847,14 +4681,16 @@ impl MiniTaskApp {
             self.tray_usage_tip = tray_usage_tip;
             if autostart != self.autostart {
                 match std::env::current_exe() {
-                    Ok(exe) => match integration::set_autostart(autostart, &exe.to_string_lossy()) {
-                        Ok(()) => {
-                            self.autostart = autostart;
+                    Ok(exe) => {
+                        match integration::set_autostart(autostart, &exe.to_string_lossy()) {
+                            Ok(()) => {
+                                self.autostart = autostart;
+                            }
+                            Err(e) => {
+                                self.notify(format!("自動起動の設定に失敗: {e}"));
+                            }
                         }
-                        Err(e) => {
-                            self.notify(format!("自動起動の設定に失敗: {e}"));
-                        }
-                    },
+                    }
                     Err(e) => self.notify(e.to_string()),
                 }
             }
@@ -3958,121 +4794,142 @@ impl MiniTaskApp {
                                 });
                         });
                         ui.separator();
-                    if let Some(smart) = &smart {
-                        // 健康状態・温度を大きく強調
-                        let health_color = match smart.status {
-                            crate::smart::SmartStatus::Good => self.palette.mem,
-                            crate::smart::SmartStatus::Caution => self.palette.warn,
-                            crate::smart::SmartStatus::Bad => self.palette.danger,
-                            crate::smart::SmartStatus::Unknown => ui.visuals().weak_text_color(),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("健康状態").strong());
-                            ui.label(RichText::new(smart.status_text()).size(22.0).strong().color(health_color));
-                            ui.add_space(24.0);
-                            ui.label(RichText::new("温度").strong());
-                            if let Some(t) = smart.temperature_c {
-                                let temp_color = if t >= 70 {
-                                    self.palette.danger
-                                } else if t >= 60 {
-                                    self.palette.warn
+                        if let Some(smart) = &smart {
+                            // 健康状態・温度を大きく強調
+                            let health_color = match smart.status {
+                                crate::smart::SmartStatus::Good => self.palette.mem,
+                                crate::smart::SmartStatus::Caution => self.palette.warn,
+                                crate::smart::SmartStatus::Bad => self.palette.danger,
+                                crate::smart::SmartStatus::Unknown => {
+                                    ui.visuals().weak_text_color()
+                                }
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("健康状態").strong());
+                                ui.label(
+                                    RichText::new(smart.status_text())
+                                        .size(22.0)
+                                        .strong()
+                                        .color(health_color),
+                                );
+                                ui.add_space(24.0);
+                                ui.label(RichText::new("温度").strong());
+                                if let Some(t) = smart.temperature_c {
+                                    let temp_color = if t >= 70 {
+                                        self.palette.danger
+                                    } else if t >= 60 {
+                                        self.palette.warn
+                                    } else {
+                                        self.palette.cpu
+                                    };
+                                    ui.label(
+                                        RichText::new(util::format_temp(t as f32, self.temp_unit))
+                                            .size(22.0)
+                                            .strong()
+                                            .color(temp_color),
+                                    );
                                 } else {
-                                    self.palette.cpu
-                                };
-                                ui.label(RichText::new(util::format_temp(t as f32, self.temp_unit)).size(22.0).strong().color(temp_color));
-                            } else {
-                                ui.label(RichText::new("—").size(22.0).strong());
+                                    ui.label(RichText::new("—").size(22.0).strong());
+                                }
+                            });
+                            ui.separator();
+                            let temp_text = smart
+                                .temperature_c
+                                .map(|t| util::format_temp(t as f32, self.temp_unit))
+                                .unwrap_or_else(|| "—".to_owned());
+                            for (label, value) in [
+                                ("モデル", smart.model.as_str()),
+                                ("シリアル番号", smart.serial.as_str()),
+                                ("ファームウェア", smart.firmware.as_str()),
+                                ("インターフェース", smart.interface.as_str()),
+                                ("温度", temp_text.as_str()),
+                                (
+                                    "電源投入時間",
+                                    smart
+                                        .power_on_hours
+                                        .map(|h| format!("{h} 時間"))
+                                        .as_deref()
+                                        .unwrap_or("—"),
+                                ),
+                                (
+                                    "電源投入回数",
+                                    smart
+                                        .power_cycles
+                                        .map(|c| c.to_string())
+                                        .as_deref()
+                                        .unwrap_or("—"),
+                                ),
+                            ] {
+                                Self::detail_row(ui, label, value.to_owned());
                             }
-                        });
-                        ui.separator();
-                        let temp_text = smart
-                            .temperature_c
-                            .map(|t| util::format_temp(t as f32, self.temp_unit))
-                            .unwrap_or_else(|| "—".to_owned());
-                        for (label, value) in [
-                            ("モデル", smart.model.as_str()),
-                            ("シリアル番号", smart.serial.as_str()),
-                            ("ファームウェア", smart.firmware.as_str()),
-                            ("インターフェース", smart.interface.as_str()),
-                            ("温度", temp_text.as_str()),
-                            (
-                                "電源投入時間",
-                                smart
-                                    .power_on_hours
-                                    .map(|h| format!("{h} 時間"))
-                                    .as_deref()
-                                    .unwrap_or("—"),
-                            ),
-                            (
-                                "電源投入回数",
-                                smart
-                                    .power_cycles
-                                    .map(|c| c.to_string())
-                                    .as_deref()
-                                    .unwrap_or("—"),
-                            ),
-                        ] {
-                            Self::detail_row(ui, label, value.to_owned());
-                        }
-                        if !smart.extra.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("追加情報").strong());
-                            for (k, v) in &smart.extra {
-                                Self::detail_row(ui, k, v.clone());
+                            if !smart.extra.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("追加情報").strong());
+                                for (k, v) in &smart.extra {
+                                    Self::detail_row(ui, k, v.clone());
+                                }
                             }
+                            if !smart.attributes.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("SMART 属性").strong());
+                                egui_extras::TableBuilder::new(ui)
+                                    .striped(true)
+                                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                                    .column(Column::initial(50.0))
+                                    .column(Column::initial(150.0))
+                                    .column(Column::initial(60.0))
+                                    .column(Column::initial(60.0))
+                                    .column(Column::initial(60.0))
+                                    .column(Column::remainder())
+                                    .header(22.0, |mut h| {
+                                        for name in [
+                                            "ID",
+                                            "属性名",
+                                            "現在値",
+                                            "最悪値",
+                                            "しきい値",
+                                            "生の値",
+                                        ] {
+                                            h.col(|ui| {
+                                                ui.strong(name);
+                                            });
+                                        }
+                                    })
+                                    .body(|mut body| {
+                                        for a in &smart.attributes {
+                                            body.row(20.0, |mut row| {
+                                                let bad =
+                                                    a.threshold > 0 && a.current <= a.threshold;
+                                                let color = if bad {
+                                                    Some(self.palette.danger)
+                                                } else {
+                                                    None
+                                                };
+                                                let cells = [
+                                                    format!("{:02X}", a.id),
+                                                    a.name.clone(),
+                                                    a.current.to_string(),
+                                                    a.worst.to_string(),
+                                                    a.threshold.to_string(),
+                                                    a.raw_text.clone(),
+                                                ];
+                                                for cell in cells {
+                                                    row.col(|ui| {
+                                                        let mut rt =
+                                                            RichText::new(cell.clone()).size(12.0);
+                                                        if let Some(c) = color {
+                                                            rt = rt.color(c);
+                                                        }
+                                                        ui.label(rt);
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                        } else {
+                            ui.label("このディスクの SMART 情報を取得できませんでした。");
                         }
-                        if !smart.attributes.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("SMART 属性").strong());
-                            egui_extras::TableBuilder::new(ui)
-                                .striped(true)
-                                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                                .column(Column::initial(50.0))
-                                .column(Column::initial(150.0))
-                                .column(Column::initial(60.0))
-                                .column(Column::initial(60.0))
-                                .column(Column::initial(60.0))
-                                .column(Column::remainder())
-                                .header(22.0, |mut h| {
-                                    for name in ["ID", "属性名", "現在値", "最悪値", "しきい値", "生の値"] {
-                                        h.col(|ui| {
-                                            ui.strong(name);
-                                        });
-                                    }
-                                })
-                                .body(|mut body| {
-                                    for a in &smart.attributes {
-                                        body.row(20.0, |mut row| {
-                                            let bad = a.threshold > 0 && a.current <= a.threshold;
-                                            let color = if bad {
-                                                Some(self.palette.danger)
-                                            } else {
-                                                None
-                                            };
-                                            let cells = [
-                                                format!("{:02X}", a.id),
-                                                a.name.clone(),
-                                                a.current.to_string(),
-                                                a.worst.to_string(),
-                                                a.threshold.to_string(),
-                                                a.raw_text.clone(),
-                                            ];
-                                            for cell in cells {
-                                                row.col(|ui| {
-                                                    let mut rt = RichText::new(cell.clone()).size(12.0);
-                                                    if let Some(c) = color {
-                                                        rt = rt.color(c);
-                                                    }
-                                                    ui.label(rt);
-                                                });
-                                            }
-                                        });
-                                    }
-                                });
-                        }
-                    } else {
-                        ui.label("このディスクの SMART 情報を取得できませんでした。");
-                    }
                     });
                 });
             // ディスクが切断された場合もダイアログを閉じる
@@ -4089,7 +4946,6 @@ impl MiniTaskApp {
             }
             self.smart_dialog_disk = next;
         }
-
     }
 }
 
@@ -4106,8 +4962,7 @@ fn open_location(exe: &str) {
 
 /// ON のときに指定色で塗るトグルスイッチ。
 fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, on_color: Color32) -> egui::Response {
-    let (rect, mut response) =
-        ui.allocate_exact_size(egui::vec2(38.0, 20.0), egui::Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(38.0, 20.0), egui::Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -4120,7 +4975,9 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, on_color: Color32) -> egui::R
         let off = ui.visuals().widgets.inactive.bg_fill;
         // OFF 色から ON 色へ補間する
         let lerp_u8 = |a: u8, b: u8| -> u8 {
-            (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
         };
         let mut track = Color32::from_rgba_unmultiplied(
             lerp_u8(off.r(), on_color.r()),

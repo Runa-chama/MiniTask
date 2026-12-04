@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use sysinfo::{CpuRefreshKind, Disks, Gpus, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, LUID};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
@@ -47,7 +48,8 @@ pub struct ProcRow {
 }
 
 /// ストレージ デバイス 1 台分の情報。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiskInfo {
     /// 物理ディスク番号 (PDH インスタンス名の先頭数字)
     pub id: String,
@@ -66,11 +68,13 @@ pub struct DiskInfo {
     pub free: u64,
     pub total: u64,
     /// SMART 健康状態 (取得できた場合)
+    #[serde(skip)]
     pub smart: Option<Arc<SmartInfo>>,
 }
 
 /// GPU 1 台分の情報。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GpuInfo {
     /// 列挙順の ID (例: "0")
     pub id: String,
@@ -85,7 +89,8 @@ pub struct GpuInfo {
 }
 
 /// NPU 1 台分の情報。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NpuInfo {
     /// PDH カウンタの LUID
     pub id: String,
@@ -98,7 +103,8 @@ pub struct NpuInfo {
 }
 
 /// システム全体の負荷。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SysLoad {
     pub cpu: f32, // 0..100
     pub mem_used: u64,

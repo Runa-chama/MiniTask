@@ -1,9 +1,10 @@
 //! 設定の永続化 (HKCU\Software\MiniTask)。
 //! 更新速度・グラフ・配色・列・ソート・タブ・システム統合を保存する。
 
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 
+use crate::remote::{DEFAULT_PORT, RemoteTarget};
 use crate::util::Palette;
 
 const SETTINGS_PATH: &str = r"Software\MiniTask";
@@ -67,6 +68,17 @@ pub struct AppSettings {
     pub window_opacity: u8,
     /// 最後に GitHub Releases をチェックした時刻 (Unix 秒)
     pub last_update_check: u64,
+
+    // --- リモート閲覧 ---
+    /// この PC のパフォーマンス情報を公開する
+    pub remote_enabled: bool,
+    /// LAN からの接続を許可する (false は 127.0.0.1 のみ)
+    pub remote_lan: bool,
+    pub remote_port: u16,
+    pub remote_token: String,
+    pub remote_targets: Vec<RemoteTarget>,
+    /// 最後に表示していた接続先 (空 = この PC)
+    pub remote_last_target: String,
 }
 
 impl Default for AppSettings {
@@ -113,8 +125,61 @@ impl Default for AppSettings {
             bg_overlay_alpha: 25,
             window_opacity: 100,
             last_update_check: 0,
+            remote_enabled: false,
+            remote_lan: false,
+            remote_port: DEFAULT_PORT,
+            remote_token: String::new(),
+            remote_targets: Vec::new(),
+            remote_last_target: String::new(),
         }
     }
+}
+
+/// レジストリに保存する接続先一覧を復元する。
+fn parse_remote_targets(raw: &str) -> Vec<RemoteTarget> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let name = parts.next()?.trim();
+            let host = parts.next()?.trim();
+            let port: u16 = parts.next()?.trim().parse().ok()?;
+            let token = parts.next()?.trim();
+            if name.is_empty()
+                || host.is_empty()
+                || token.is_empty()
+                || !(1024..=65535).contains(&port)
+            {
+                return None;
+            }
+            Some(RemoteTarget {
+                name: name.to_owned(),
+                host: host.to_owned(),
+                port,
+                token: token.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn clean_registry_field(value: &str) -> String {
+    value.replace(['\t', '\r', '\n'], " ")
+}
+
+/// 接続先一覧をタブ区切りの行として保存する。
+fn encode_remote_targets(targets: &[RemoteTarget]) -> String {
+    targets
+        .iter()
+        .map(|target| {
+            format!(
+                "{}\t{}\t{}\t{}",
+                clean_registry_field(&target.name),
+                clean_registry_field(&target.host),
+                target.port,
+                clean_registry_field(&target.token)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn read_bool(key: &RegKey, name: &str, default: bool) -> bool {
@@ -126,7 +191,11 @@ fn read_bool(key: &RegKey, name: &str, default: bool) -> bool {
 
 fn read_palette(key: &RegKey, prefix: &str, default: Palette) -> Palette {
     let mut p = default;
-    for (i, (k, name)) in Palette::keys().iter().zip(Palette::names().iter()).enumerate() {
+    for (i, (k, name)) in Palette::keys()
+        .iter()
+        .zip(Palette::names().iter())
+        .enumerate()
+    {
         let full = format!("{prefix}{k}");
         let _ = name;
         if let Ok(v) = key.get_value::<String, _>(&full) {
@@ -148,7 +217,8 @@ impl AppSettings {
     /// レジストリから読み込む。値が無い/壊れていれば既定値を使う。
     pub fn load() -> Self {
         let mut s = Self::default();
-        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(SETTINGS_PATH, KEY_READ)
+        let Ok(key) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(SETTINGS_PATH, KEY_READ)
         else {
             return s;
         };
@@ -228,13 +298,29 @@ impl AppSettings {
         if let Ok(v) = key.get_value::<u64, _>("LastUpdateCheck") {
             s.last_update_check = v;
         }
+        s.remote_enabled = read_bool(&key, "RemoteEnabled", s.remote_enabled);
+        s.remote_lan = read_bool(&key, "RemoteLan", s.remote_lan);
+        if let Ok(v) = key.get_value::<u32, _>("RemotePort") {
+            if (1024..=65535).contains(&v) {
+                s.remote_port = v as u16;
+            }
+        }
+        if let Ok(v) = key.get_value::<String, _>("RemoteToken") {
+            s.remote_token = v;
+        }
+        if let Ok(v) = key.get_value::<String, _>("RemoteTargets") {
+            s.remote_targets = parse_remote_targets(&v);
+        }
+        if let Ok(v) = key.get_value::<String, _>("RemoteLastTarget") {
+            s.remote_last_target = v;
+        }
         s
     }
 
     /// レジストリへ保存する。
     pub fn save(&self) {
-        let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER)
-            .create_subkey_with_flags(SETTINGS_PATH, KEY_WRITE)
+        let Ok((key, _)) =
+            RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(SETTINGS_PATH, KEY_WRITE)
         else {
             return;
         };
@@ -268,6 +354,15 @@ impl AppSettings {
         let _ = key.set_value("BgOverlayAlpha", &(self.bg_overlay_alpha as u32));
         let _ = key.set_value("WindowOpacity", &(self.window_opacity as u32));
         let _ = key.set_value("LastUpdateCheck", &self.last_update_check);
+        let _ = key.set_value("RemoteEnabled", &(self.remote_enabled as u32));
+        let _ = key.set_value("RemoteLan", &(self.remote_lan as u32));
+        let _ = key.set_value("RemotePort", &(self.remote_port as u32));
+        let _ = key.set_value("RemoteToken", &self.remote_token);
+        let _ = key.set_value(
+            "RemoteTargets",
+            &encode_remote_targets(&self.remote_targets),
+        );
+        let _ = key.set_value("RemoteLastTarget", &self.remote_last_target);
         // 旧設定・旧注入フックの残骸を掃除
         let _ = key.delete_value("TaskbarMenu");
         let _ = key.delete_value("HookInstalled");
@@ -313,6 +408,12 @@ impl AppSettings {
             && self.bg_overlay_alpha == other.bg_overlay_alpha
             && self.window_opacity == other.window_opacity
             && self.last_update_check == other.last_update_check
+            && self.remote_enabled == other.remote_enabled
+            && self.remote_lan == other.remote_lan
+            && self.remote_port == other.remote_port
+            && self.remote_token == other.remote_token
+            && self.remote_targets == other.remote_targets
+            && self.remote_last_target == other.remote_last_target
     }
 
     /// 現在のモードに対応するパレット。
@@ -331,5 +432,38 @@ impl AppSettings {
             2 => 1,
             _ => self.tab,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_targets_roundtrip() {
+        let targets = vec![
+            RemoteTarget {
+                name: "ゲーミング PC".to_owned(),
+                host: "192.168.1.20".to_owned(),
+                port: 47777,
+                token: "0123456789abcdef0123456789abcdef".to_owned(),
+            },
+            RemoteTarget {
+                name: "サブ".to_owned(),
+                host: "desktop-sub".to_owned(),
+                port: 50000,
+                token: "fedcba9876543210fedcba9876543210".to_owned(),
+            },
+        ];
+        let encoded = encode_remote_targets(&targets);
+        assert_eq!(parse_remote_targets(&encoded), targets);
+    }
+
+    #[test]
+    fn remote_targets_skip_invalid_lines() {
+        let raw = "ok\thost\t47777\ttoken\nbad\nname\thost\t80\ttoken\n\thost\t47777\ttoken";
+        let parsed = parse_remote_targets(raw);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ok");
     }
 }

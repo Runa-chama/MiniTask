@@ -18,6 +18,7 @@ mod net;
 mod netadapter;
 mod perf;
 mod process;
+mod remote;
 mod selftest;
 mod settings;
 mod smart;
