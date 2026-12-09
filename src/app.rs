@@ -579,6 +579,7 @@ pub struct MiniTaskApp {
     remote_test_busy: bool,
     remote_fw_msg: Option<String>,
     remote_form_msg: Option<String>,
+    remote_qr_cache: Option<(String, egui::TextureHandle)>,
     remote_task_tx: Sender<RemoteTaskMsg>,
     remote_task_rx: Receiver<RemoteTaskMsg>,
 }
@@ -673,6 +674,32 @@ impl PerfSample {
             gpu_temps: m.gpu_temps.clone(),
         }
     }
+}
+
+/// QR コードを `egui::ColorImage` に変換する。白背景・黒モジュール、QUIET ZONE 付き。
+fn qr_color_image(content: &str, module_scale: usize, quiet_zone: usize) -> Option<egui::ColorImage> {
+    let code = qrcode::QrCode::new(content.as_bytes()).ok()?;
+    let module_scale = module_scale.max(1);
+    let width = code.width();
+    let total = (width + quiet_zone * 2) * module_scale;
+    let mut pixels = vec![egui::Color32::WHITE; total * total];
+
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] != qrcode::Color::Dark {
+                continue;
+            }
+            let start_x = (x + quiet_zone) * module_scale;
+            let start_y = (y + quiet_zone) * module_scale;
+            for dy in 0..module_scale {
+                for dx in 0..module_scale {
+                    pixels[(start_y + dy) * total + start_x + dx] = egui::Color32::BLACK;
+                }
+            }
+        }
+    }
+
+    Some(egui::ColorImage::new([total, total], pixels))
 }
 
 impl MiniTaskApp {
@@ -972,6 +999,7 @@ impl MiniTaskApp {
             remote_test_busy: false,
             remote_fw_msg: None,
             remote_form_msg: None,
+            remote_qr_cache: None,
             remote_task_tx,
             remote_task_rx,
         };
@@ -4333,6 +4361,67 @@ impl MiniTaskApp {
                                     );
                                 }
                             }
+
+                            // QR コードペアリング (Android などのクライアント向け)
+                            if remote_token.is_empty() {
+                                self.remote_qr_cache = None;
+                                ui.label(
+                                    RichText::new("トークンを入力してください")
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            } else if remote_lan && self.remote_local_ip.is_none() {
+                                // LAN 公開だが IPv4 が取れないときは QR を出せない
+                            } else {
+                                let qr_host = if remote_lan {
+                                    self.remote_local_ip.clone().unwrap_or_default()
+                                } else {
+                                    "127.0.0.1".to_owned()
+                                };
+                                let content =
+                                    format!("minitask://{qr_host}:{remote_port}?token={remote_token}");
+
+                                let cache_matches = self
+                                    .remote_qr_cache
+                                    .as_ref()
+                                    .is_some_and(|(cached, _)| cached == &content);
+                                if !cache_matches {
+                                    match qr_color_image(&content, 4, 4) {
+                                        Some(image) => {
+                                            let handle = ui.ctx().load_texture(
+                                                "minitask_remote_qr",
+                                                image,
+                                                egui::TextureOptions::NEAREST,
+                                            );
+                                            self.remote_qr_cache = Some((content.clone(), handle));
+                                        }
+                                        None => self.remote_qr_cache = None,
+                                    }
+                                }
+
+                                if let Some((_, texture)) = &self.remote_qr_cache {
+                                    let tex = egui::load::SizedTexture::from_handle(texture);
+                                    ui.add(
+                                        egui::Image::from_texture(tex)
+                                            .fit_to_exact_size(egui::Vec2::splat(220.0)),
+                                    );
+                                    if ui.button("QR をコピー").clicked() {
+                                        ui.ctx().copy_text(content.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(content.clone())
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("QR コードを生成できませんでした")
+                                            .small()
+                                            .color(self.palette.danger),
+                                    );
+                                }
+                            }
+
                             ui.horizontal(|ui| {
                                 if ui
                                     .button("Windows ファイアウォールに規則を追加")
@@ -5049,4 +5138,26 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, on_color: Color32) -> egui::R
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_color_image_has_dark_modules_and_quiet_zone() {
+        let content = "minitask://192.168.1.10:47777?token=0123456789abcdef0123456789abcdef";
+        let image = qr_color_image(content, 4, 4).expect("QR code");
+        let width = image.size[0];
+
+        assert_eq!(image.size, [width, width]);
+        assert_eq!(image.pixels[0], egui::Color32::WHITE);
+        assert!(image.pixels.iter().any(|p| *p == egui::Color32::BLACK));
+        assert!(image.pixels.iter().any(|p| *p == egui::Color32::WHITE));
+
+        // 上側の QUIET ZONE (4 モジュール × scale) はすべて白。
+        for pixel in image.pixels.iter().take(width * 16) {
+            assert_eq!(*pixel, egui::Color32::WHITE);
+        }
+    }
 }
