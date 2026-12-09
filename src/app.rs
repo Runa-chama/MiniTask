@@ -16,7 +16,8 @@ use crate::integration;
 use crate::net::NetSession;
 use crate::process::{self, FastMetrics, ProcCollector, ProcRow, SysLoad};
 use crate::remote::{
-    HostConfig, HostController, HostShared, RemoteClient, RemoteInfo, RemotePhase, RemoteTarget,
+    HostConfig, HostController, HostShared, LocalAddress, RemoteClient, RemoteInfo, RemotePhase,
+    RemoteTarget,
 };
 use crate::settings::AppSettings;
 use crate::startup::{self, StartupEntry};
@@ -575,6 +576,7 @@ pub struct MiniTaskApp {
     remote_sent_paused: bool,
     remote_draft: RemoteDraft,
     remote_local_ip: Option<String>,
+    remote_local_addresses: Vec<LocalAddress>,
     remote_test: Option<(String, Result<(RemoteInfo, u64), String>)>,
     remote_test_busy: bool,
     remote_fw_msg: Option<String>,
@@ -827,6 +829,16 @@ impl MiniTaskApp {
             .map(|t| t.size_vec2())
             .unwrap_or(Vec2::ZERO);
         let (remote_task_tx, remote_task_rx) = mpsc::channel();
+        let remote_local_addresses = crate::remote::local_ipv4_addresses();
+        let remote_local_ip = match crate::remote::local_ipv4() {
+            Some(ip) if remote_local_addresses.iter().any(|value| value.address == ip) => {
+                Some(ip)
+            }
+            Some(ip) if remote_local_addresses.is_empty() => Some(ip),
+            _ => remote_local_addresses
+                .first()
+                .map(|value| value.address.clone()),
+        };
         let mut app = Self {
             collector,
             collector_sent_interval: initial_interval,
@@ -994,7 +1006,8 @@ impl MiniTaskApp {
             remote_sent_interval: initial_interval,
             remote_sent_paused: false,
             remote_draft: RemoteDraft::default(),
-            remote_local_ip: crate::remote::local_ipv4(),
+            remote_local_ip,
+            remote_local_addresses,
             remote_test: None,
             remote_test_busy: false,
             remote_fw_msg: None,
@@ -4009,6 +4022,8 @@ impl MiniTaskApp {
             let mut remote_token = self.remote_token.clone();
             let mut remote_targets = self.remote_targets.clone();
             let mut remote_draft = self.remote_draft.clone();
+            let mut remote_local_ip = self.remote_local_ip.clone();
+            let remote_local_addresses = self.remote_local_addresses.clone();
             let ifeo_active = integration::is_replace_active();
 
             egui::Window::new("設定")
@@ -4352,13 +4367,58 @@ impl MiniTaskApp {
                                 RichText::new(format!("待受: {status_text}")).color(status_color),
                             );
                             if remote_lan {
-                                if let Some(ip) = &self.remote_local_ip {
-                                    ui.label(format!("この PC のアドレス: {ip}:{remote_port}"));
+                                if remote_local_addresses.is_empty() {
+                                    if let Some(ip) = &remote_local_ip {
+                                        ui.label(format!("この PC のアドレス: {ip}:{remote_port}"));
+                                    } else {
+                                        ui.label(
+                                            RichText::new("IPv4 アドレスを取得できませんでした")
+                                                .color(self.palette.warn),
+                                        );
+                                    }
                                 } else {
-                                    ui.label(
-                                        RichText::new("IPv4 アドレスを取得できませんでした")
-                                            .color(self.palette.warn),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label("ローカル アドレス:");
+                                        let selected_text = remote_local_ip
+                                            .as_deref()
+                                            .map(|selected| {
+                                                match remote_local_addresses
+                                                    .iter()
+                                                    .find(|value| value.address == selected)
+                                                {
+                                                    Some(value) => {
+                                                        format!("{selected} — {}", value.interface)
+                                                    }
+                                                    None => selected.to_owned(),
+                                                }
+                                            })
+                                            .unwrap_or_else(|| {
+                                                "IPv4 アドレスを取得できませんでした".to_owned()
+                                            });
+                                        egui::ComboBox::from_id_salt("remote_local_address")
+                                            .width(360.0)
+                                            .selected_text(selected_text)
+                                            .show_ui(ui, |ui| {
+                                                for value in &remote_local_addresses {
+                                                    let selected = remote_local_ip.as_deref()
+                                                        == Some(value.address.as_str());
+                                                    let label = format!(
+                                                        "{} — {}",
+                                                        value.address, value.interface
+                                                    );
+                                                    if ui.selectable_label(selected, label).clicked()
+                                                    {
+                                                        remote_local_ip =
+                                                            Some(value.address.clone());
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    if let Some(ip) = &remote_local_ip {
+                                        ui.label(format!(
+                                            "この PC のアドレス: {ip}:{remote_port}"
+                                        ));
+                                    }
                                 }
                             }
 
@@ -4370,11 +4430,11 @@ impl MiniTaskApp {
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
-                            } else if remote_lan && self.remote_local_ip.is_none() {
+                            } else if remote_lan && remote_local_ip.is_none() {
                                 // LAN 公開だが IPv4 が取れないときは QR を出せない
                             } else {
                                 let qr_host = if remote_lan {
-                                    self.remote_local_ip.clone().unwrap_or_default()
+                                    remote_local_ip.clone().unwrap_or_default()
                                 } else {
                                     "127.0.0.1".to_owned()
                                 };
@@ -4719,6 +4779,7 @@ impl MiniTaskApp {
             self.remote_token = remote_token;
             self.remote_targets = remote_targets;
             self.remote_draft = remote_draft;
+            self.remote_local_ip = remote_local_ip;
             // ポート入力中に何度も再バインドしないよう、ページを離れたか閉じたときだけ反映する
             if host_changed {
                 self.remote_host_dirty = true;

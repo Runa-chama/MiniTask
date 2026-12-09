@@ -366,7 +366,7 @@ fn ip_adapters() -> HashMap<String, IpInfo> {
     map
 }
 
-fn inet_ntop(family: u16, addr: *const std::ffi::c_void) -> String {
+pub(crate) fn inet_ntop(family: u16, addr: *const std::ffi::c_void) -> String {
     let mut buf = [0u16; 64];
     let result = unsafe { InetNtopW(family as i32, addr, buf.as_mut_ptr(), buf.len()) };
     if result.is_null() {

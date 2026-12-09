@@ -29,6 +29,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const SERVER_STACK: usize = 1024 * 1024;
 const CLIENT_STACK: usize = 512 * 1024;
 
+/// ローカルの IPv4 アドレス 1 件。`interface` はインターフェイス名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAddress {
+    pub interface: String,
+    pub address: String,
+}
+
 /// 設定に保存する接続先。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTarget {
@@ -709,6 +716,87 @@ pub fn generate_token() -> Result<String, String> {
         return Err(format!("乱数生成に失敗しました (NTSTATUS 0x{status:08X})"));
     }
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// インターフェイスごとのローカル IPv4 アドレスを列挙する。
+pub fn local_ipv4_addresses() -> Vec<LocalAddress> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 0u32;
+    let status = unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != ERROR_BUFFER_OVERFLOW || size == 0 {
+        return Vec::new();
+    }
+
+    let mut buffer = vec![0u8; size as usize];
+    let status = unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !current.is_null() {
+        let adapter = unsafe { &*current };
+        let mut interface = unsafe { crate::perf::wide_ptr_to_string(adapter.FriendlyName) };
+        if interface.is_empty() {
+            interface = unsafe { crate::perf::wide_ptr_to_string(adapter.Description) };
+        }
+        let mut address = adapter.FirstUnicastAddress;
+        while !address.is_null() {
+            let unicast = unsafe { &*address };
+            if !unicast.Address.lpSockaddr.is_null() {
+                let sockaddr_in = unsafe { &*unicast.Address.lpSockaddr.cast::<SOCKADDR_IN>() };
+                if sockaddr_in.sin_family == AF_INET {
+                    let ip = crate::netadapter::inet_ntop(
+                        AF_INET,
+                        &sockaddr_in.sin_addr as *const _ as *const std::ffi::c_void,
+                    );
+                    let valid = !ip.is_empty()
+                        && ip != "0.0.0.0"
+                        && !ip.starts_with("127.")
+                        && !result.iter().any(|value: &LocalAddress| {
+                            value.address == ip && value.interface == interface
+                        });
+                    if valid {
+                        result.push(LocalAddress {
+                            interface: if interface.is_empty() {
+                                "インターフェイス".to_owned()
+                            } else {
+                                interface.clone()
+                            },
+                            address: ip,
+                        });
+                    }
+                }
+            }
+            address = unicast.Next;
+        }
+        current = adapter.Next;
+    }
+    result
 }
 
 /// ルーティング用に、実際に通信へ使われそうな IPv4 アドレスを返す。
