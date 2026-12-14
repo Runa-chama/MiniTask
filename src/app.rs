@@ -549,6 +549,8 @@ pub struct MiniTaskApp {
     window_opacity: u8,
     graph_solo: bool,
     fullscreen: bool,
+    /// 直前に検出した最大化状態 (最大化/復元の遷移で再描画取りこぼし対策)
+    last_maximized: bool,
 
     // --- アイコン / SMART ---
     icon_cache: IconCache,
@@ -988,6 +990,7 @@ impl MiniTaskApp {
             window_opacity: settings.window_opacity,
             graph_solo: false,
             fullscreen: false,
+            last_maximized: false,
             icon_cache: IconCache::default(),
             smart_dialog_disk: None,
             host,
@@ -1473,8 +1476,9 @@ impl MiniTaskApp {
 
 impl eframe::App for MiniTaskApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let hwnd = integration::main_window_hwnd();
         // ウィンドウ透明度は winit がスタイルを初期化し直すことがあるため毎フレーム維持する
-        integration::ensure_window_opacity(self.window_opacity);
+        util::set_window_opacity(hwnd, self.window_opacity);
         if self.theme_dirty {
             util::setup_fonts(ctx, &self.font_family);
             util::setup_theme(
@@ -1517,6 +1521,16 @@ impl eframe::App for MiniTaskApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        // 最大化/復元の遷移を検知して再描画を取りこぼし防ぐ。
+        // 最大化で GL サーフェイスがリサイズされると、競合で 1 フレーム飛ぶと
+        // クリア色 (ほぼ黒) が残って見えるため、遷移ごとに追加要求する。
+        let now_maximized = util::is_window_maximized(hwnd);
+        if now_maximized != self.last_maximized {
+            self.last_maximized = now_maximized;
+            ctx.request_repaint();
+            // WM_SIZE の同期描画を取りこぼしても WM_PAINT を再発行させる
+            util::request_repaint_after_resize(hwnd);
         }
         // トレイアイコンからのメッセージ
         if let Some(rx) = &self.tray_rx {
@@ -1859,6 +1873,29 @@ impl eframe::App for MiniTaskApp {
         });
 
         self.dialogs(ui.ctx());
+    }
+
+    /// クリア色をテーマの背景に合わせる。
+    ///
+    /// eframe は各フレームの先頭 (egui パス前) にバックバッファをこの色で
+    /// 埋める。既定値は (12,12,12,180) のほぼ黒なので、最大化などのリサイズ
+    /// でサーフェイスが作り直された直後など、パネルがまだ全面を覆えていない
+    /// フレームで黒い地が残って見える。ダーク/ライト・背景画像の有無に応じた
+    /// パネル背景色を不透明で返し、地とパネルの段差なくす。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let base = if self.bg_texture.is_some() {
+            // 背景画像あり: ui() で余白を埋める基本色に合わせる
+            if self.dark_mode {
+                egui::Color32::from_rgb(20, 22, 27)
+            } else {
+                egui::Color32::from_rgb(246, 246, 246)
+            }
+        } else if self.dark_mode {
+            egui::Color32::from_rgb(25, 27, 33)
+        } else {
+            egui::Color32::from_rgb(243, 243, 243)
+        };
+        base.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

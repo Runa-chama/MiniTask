@@ -3,9 +3,14 @@
 use std::collections::VecDeque;
 
 use egui::{Color32, Pos2, Vec2};
-use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
+use windows_sys::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow};
 use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetWindowLongPtrW, IsZoomed, LWA_ALPHA, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, WS_EX_LAYERED,
+};
 
 pub const ACCENT: Color32 = Color32::from_rgb(47, 154, 154); // テーマ既定のアクセント #2F9A9A
 pub const CPU_COLOR: Color32 = Color32::from_rgb(96, 205, 255);
@@ -981,6 +986,59 @@ pub fn cpu_color(pct: f32, palette: &Palette) -> Option<Color32> {
         Some(palette.warn)
     } else {
         None
+    }
+}
+
+/// ウィンドウが最大化されているか (IsZoomed)。
+///
+/// 最大化のたびに `WS_MAXIMIZEBOX`/`WS_MINIMIZEBOX` が入れ替わるため、
+/// この 2 ビットの有無では判定できない。`IsZoomed` が正解。
+pub fn is_window_maximized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsZoomed(hwnd as HWND) != 0 }
+}
+
+/// 最大化状態が変わった直後に呼び、描画を確実にさせる。
+///
+/// 最大化/復元で `WM_SIZE` が来ると winit が `Resized` を送り、eframe は
+/// そのフレームで同期描画する。ただしトレイ格納との競合でフレームが
+/// 1 枚飛ぶと、リサイズ直後のクリア色 (既定はほぼ黒) が残って見える。
+/// ここでもう 1 回再描画を要求して取りこぼす。
+pub fn request_repaint_after_resize(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        // RDW_INTERNALPAINT: 不可視でも WM_PAINT を発行させる
+        RedrawWindow(hwnd as HWND, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT);
+    }
+}
+
+/// `WS_EX_LAYERED` を付与してウィンドウ全体を半透明にする。
+///
+/// 透明度 100% なら何もしない。既に `WS_EX_LAYERED` が付いていれば
+/// 不透明度だけ更新する。
+pub fn set_window_opacity(hwnd: isize, percent: u8) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let alpha = (percent as f32 * 2.55).round().clamp(0.0, 255.0) as u8;
+        if percent >= 100 {
+            // 100% に戻すときは Layered を外して通常描画にする
+            let ex = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
+            if ex & WS_EX_LAYERED as isize != 0 {
+                SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, ex & !WS_EX_LAYERED as isize);
+            }
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED as isize == 0 {
+            SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+        }
+        SetLayeredWindowAttributes(hwnd as HWND, 0, alpha, LWA_ALPHA);
     }
 }
 
