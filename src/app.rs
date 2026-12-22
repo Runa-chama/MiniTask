@@ -2235,11 +2235,22 @@ impl MiniTaskApp {
         let painter = ui.painter();
         let x = rect.left() + 106.0;
         let wrap_width = (rect.right() - x - 8.0).max(40.0);
-        painter.text(
-            egui::pos2(x, rect.top() + 8.0),
-            egui::Align2::LEFT_TOP,
-            label,
+        let mut label_job = egui::text::LayoutJob::simple(
+            label.to_owned(),
             egui::FontId::proportional(14.0),
+            ui.visuals().text_color(),
+            wrap_width,
+        );
+        label_job.wrap = egui::text::TextWrapping {
+            max_width: wrap_width,
+            max_rows: 1,
+            overflow_character: Some('…'),
+            ..Default::default()
+        };
+        let label_galley = painter.layout_job(label_job);
+        painter.galley(
+            egui::pos2(x, rect.top() + 8.0),
+            label_galley,
             ui.visuals().text_color(),
         );
         let mut value_y = rect.top() + 50.0;
@@ -2267,27 +2278,90 @@ impl MiniTaskApp {
             value_y = (detail_y + galley.size().y + 3.0).max(value_y);
         }
         if !value.is_empty() {
-            painter.text(
-                egui::pos2(x, value_y.min(rect.bottom() - 15.0)),
-                egui::Align2::LEFT_TOP,
-                value,
+            let mut val_job = egui::text::LayoutJob::simple(
+                value.to_owned(),
                 egui::FontId::proportional(13.0),
+                color,
+                wrap_width,
+            );
+            val_job.wrap = egui::text::TextWrapping {
+                max_width: wrap_width,
+                max_rows: 1,
+                overflow_character: Some('…'),
+                ..Default::default()
+            };
+            let val_galley = painter.layout_job(val_job);
+            painter.galley(
+                egui::pos2(x, value_y.min(rect.bottom() - 15.0)),
+                val_galley,
                 color,
             );
         }
     }
 
-    /// 詳細情報の 1 行 (ラベル左・値は固定幅の右側)。
+    /// 詳細情報の 1 行 (ラベル左・値右、列幅に収まるよう自動調整)。
     fn detail_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
-        ui.horizontal(|ui| {
-            let resp = ui.label(
-                RichText::new(label)
-                    .size(12.0)
-                    .color(ui.visuals().weak_text_color()),
+        Self::detail_row_impl(ui, label, &value.into(), None, 160.0);
+    }
+
+    /// ラベル幅の目安を指定した詳細行。
+    fn detail_row_w(ui: &mut egui::Ui, label: &str, value: impl Into<String>, label_w: f32) {
+        Self::detail_row_impl(ui, label, &value.into(), None, label_w);
+    }
+
+    /// 色付き・ラベル幅指定の詳細行。
+    fn detail_row_colored_w(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: impl Into<String>,
+        color: egui::Color32,
+        label_w: f32,
+    ) {
+        Self::detail_row_impl(ui, label, &value.into(), Some(color), label_w);
+    }
+
+    /// 詳細行の共通実装。列幅に応じてラベル幅を上限 45% に抑え、
+    /// 隣接列への侵食や値の 1 文字折り返しを防ぐ。
+    fn detail_row_impl(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &str,
+        color: Option<egui::Color32>,
+        preferred_label_w: f32,
+    ) {
+        let col_w = ui.available_width();
+        let (label_w, gap, value_w) = detail_row_widths(col_w, preferred_label_w);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(label_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_max_width(label_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .wrap(),
+                    );
+                },
             );
-            ui.add_space((170.0 - resp.rect.width()).max(10.0));
-            // 長い説明・IPv6 等は折り返して表示し、画面外にはみ出さないようにする
-            ui.add(egui::Label::new(RichText::new(value).size(13.0).monospace()).wrap());
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                Vec2::new(value_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_max_width(value_w);
+                    let mut rt = RichText::new(value).size(13.0).monospace();
+                    if let Some(c) = color {
+                        rt = rt.color(c);
+                    }
+                    ui.add(egui::Label::new(rt).wrap());
+                },
+            );
         });
     }
 
@@ -2318,32 +2392,6 @@ impl MiniTaskApp {
                     egui::Color32::from_black_alpha(100),
                 );
             });
-    }
-
-    /// 色付きの値を持つ詳細行 (SMART の健康状態・温度など)。
-    fn detail_row_colored(
-        ui: &mut egui::Ui,
-        label: &str,
-        value: impl Into<String>,
-        color: egui::Color32,
-    ) {
-        ui.horizontal(|ui| {
-            let resp = ui.label(
-                RichText::new(label)
-                    .size(12.0)
-                    .color(ui.visuals().weak_text_color()),
-            );
-            ui.add_space((170.0 - resp.rect.width()).max(10.0));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(value.into())
-                        .size(13.0)
-                        .monospace()
-                        .color(color),
-                )
-                .wrap(),
-            );
-        });
     }
 
     /// CPU グラフの右クリックメニュー (グラフ種別の切替)。
@@ -2450,15 +2498,18 @@ impl MiniTaskApp {
 
     fn performance_tab(&mut self, ui: &mut egui::Ui) {
         let mut chosen_source: Option<String> = None;
-        ui.horizontal(|ui| {
+        // 狭い・縦長ウィンドウでリモート状態行が右へはみ出して CentralPanel 全体の
+        // available_width を拡張してしまわないよう、折り返しレイアウトにする。
+        ui.horizontal_wrapped(|ui| {
             ui.label("表示先:");
             let current = if self.remote_source.is_empty() {
                 "この PC".to_owned()
             } else {
                 self.remote_source.clone()
             };
+            let combo_w = 220.0_f32.min((ui.available_width() - 60.0).max(120.0));
             egui::ComboBox::from_id_salt("perf_source")
-                .width(220.0)
+                .width(combo_w)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     if ui
@@ -2490,9 +2541,8 @@ impl MiniTaskApp {
                     }
                     RemotePhase::Error => (self.palette.danger, "切断 (再試行中)".to_owned()),
                 };
-                ui.separator();
-                ui.label(RichText::new("●").color(color));
-                ui.label(RichText::new(format!("{} — {}", state.host, text)).color(color));
+                ui.label(RichText::new("|").color(ui.visuals().weak_text_color()));
+                ui.label(RichText::new(format!("● {} — {}", state.host, text)).color(color));
                 if state.phase == RemotePhase::Connected {
                     let age = state.effective_age_ms();
                     let stale = state.interval_ms > 0 && age > state.interval_ms as u64 * 3 + 1500;
@@ -2624,8 +2674,9 @@ impl MiniTaskApp {
         let mut clicked_sel: Option<PerfSel> = None;
         // グラフ単独表示モードでは左ナビを隠す
         if !self.graph_solo {
+            let nav_w = (ui.available_width() * 0.36).clamp(200.0, 280.0);
             egui::Panel::left("perf_nav")
-                .exact_size(280.0)
+                .exact_size(nav_w)
                 .resizable(false)
                 .drag_to_open(false)
                 .show(ui, |ui| {
@@ -2733,8 +2784,9 @@ impl MiniTaskApp {
         }
 
         // ScrollArea の内側では available_height() が実質無限大になるため、
-        // 入る前に実ビューポート高さを記録する。詳細行・余白の実測高さは
+        // 入る前に実ビューポートサイズを記録する。詳細行・余白の実測高さは
         // 毎フレーム自動補正し、収まるときはスクロールバーを出さない。
+        let viewport_w = ui.available_width().clamp(0.0, 4000.0);
         let viewport_h = ui.available_height().clamp(0.0, 4000.0);
         let overhead = self.perf_overhead;
         let mut content_h = 0.0_f32;
@@ -2747,9 +2799,12 @@ impl MiniTaskApp {
                 bottom: 12,
             })
             .show(ui, |ui| {
+                let inner_max_w = (viewport_w - 32.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let pane_w = ui.available_width().min(inner_max_w).clamp(60.0, 4000.0);
+                        ui.set_max_width(pane_w);
                         // --- 中央: 選択中メトリクスの大きなグラフと詳細 ---
                         // GPU/NPU はエンジン種別が選択されていればそのグラフを表示する
                         let (title, subtitle, value, hist, color) = match &self.perf_sel {
@@ -2881,28 +2936,59 @@ impl MiniTaskApp {
                         };
 
                         ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(title).size(22.0).strong().color(color));
-                                ui.label(
-                                    RichText::new(subtitle)
-                                        .size(12.0)
-                                        .color(ui.visuals().weak_text_color()),
+                        {
+                            // 右端の大きな現在値が狭い画面でも切れず、長いタイトル/サブタイトルと
+                            // 衝突しないよう左右の領域幅を明示的に配分する。
+                            let val_galley = ui.painter().layout_no_wrap(
+                                value.clone(),
+                                egui::FontId::monospace(32.0),
+                                color,
+                            );
+                            let right_w = (val_galley.size().x + 14.0).min(pane_w * 0.45);
+                            let gap = 8.0_f32;
+                            let left_w = (pane_w - right_w - gap).max(80.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_max_width(left_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .size(22.0)
+                                                    .strong()
+                                                    .color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(subtitle)
+                                                    .size(12.0)
+                                                    .color(ui.visuals().weak_text_color()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                ui.add_space(gap);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 0.0),
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(value)
+                                                .size(32.0)
+                                                .strong()
+                                                .monospace()
+                                                .color(color),
+                                        );
+                                    },
                                 );
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(value)
-                                            .size(32.0)
-                                            .strong()
-                                            .monospace()
-                                            .color(color),
-                                    );
-                                },
-                            );
-                        });
+                        }
                         ui.add_space(10.0);
                         // ヘッダー・ラベル・詳細情報 (最大 6 行)・区切り線・余白の予約分 ~320px
                         let avail_h = viewport_h;
@@ -2911,31 +2997,32 @@ impl MiniTaskApp {
                         } else {
                             (avail_h * 0.52).min(avail_h - overhead).clamp(80.0, 340.0)
                         };
-                        let gw = ui.available_width().clamp(60.0, 4000.0);
+                        let gw = pane_w;
                         // グラフのダブルクリックで単独表示を切り替える
                         let mut graph_double_clicked = false;
 
                         if self.perf_sel == PerfSel::Cpu
                             && self.cpu_graph_mode == CpuGraphMode::PerCore
                         {
-                            // 論理プロセッサごとのグラフ
+                            // 論理プロセッサごとのグラフ: 幅に応じて列数を折り返し、
+                            // セル内の「CPU 15」と「100%」が重ならない最小幅を維持する。
+                            const CELL_GAP: f32 = 6.0;
                             let n = self.core_hist.len().max(1);
-                            let rows = if n <= 4 { 1 } else { 2 };
-                            let cols = n.div_ceil(rows);
+                            let (rows, cols) = per_core_grid_dims(n, gw);
                             // 行間には egui が item_spacing.y を挿入するので考慮する
                             let row_gap = ui.spacing().item_spacing.y;
-                            let ch = ((gh - (rows as f32 - 1.0) * row_gap) / rows as f32).max(36.0);
-                            const CELL_GAP: f32 = 6.0;
+                            let ch = ((gh - (rows as f32 - 1.0) * row_gap) / rows as f32).max(42.0);
                             for row in 0..rows {
                                 // 1 行分の領域をまとめて確保し、セルは内側に手動配置する。
                                 // (セルごとに allocate_exact_size すると item_spacing.x が
                                 //  自動挿入され、右端がはみ出すため)
-                                let w = ui.available_width().clamp(0.0, 8000.0);
+                                let w = gw;
                                 let (row_rect, row_resp) =
                                     ui.allocate_exact_size(Vec2::new(w, ch), egui::Sense::click());
                                 graph_double_clicked |= row_resp.double_clicked();
                                 let cw =
                                     ((w - (cols as f32 - 1.0) * CELL_GAP) / cols as f32).max(24.0);
+                                let text_pad = if cw < 96.0 { 5.0 } else { 8.0 };
                                 for col in 0..cols {
                                     let idx = row * cols + col;
                                     if idx >= self.core_hist.len() {
@@ -2953,14 +3040,14 @@ impl MiniTaskApp {
                                     painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
                                     let cur = self.load.core_usage.get(idx).copied().unwrap_or(0.0);
                                     painter.text(
-                                        rect.left_top() + egui::vec2(8.0, 4.0),
+                                        rect.left_top() + egui::vec2(text_pad, 4.0),
                                         egui::Align2::LEFT_TOP,
                                         format!("CPU {idx}"),
                                         egui::FontId::proportional(11.0),
                                         ui.visuals().weak_text_color(),
                                     );
                                     painter.text(
-                                        egui::pos2(rect.right() - 8.0, rect.top() + 4.0),
+                                        egui::pos2(rect.right() - text_pad, rect.top() + 4.0),
                                         egui::Align2::RIGHT_TOP,
                                         format!("{cur:.0}%"),
                                         egui::FontId::proportional(11.0),
@@ -3259,418 +3346,120 @@ impl MiniTaskApp {
                         ui.add_space(10.0);
                         ui.separator();
 
-                        // 詳細情報 (2 列)
+                        // 詳細情報 (幅に応じて 1〜3 列へ自動切替)
                         let d = &self.load;
-                        let gb = util::fmt_bytes;
                         if graph_double_clicked {
                             self.graph_solo = !self.graph_solo;
                         }
                         let mut smart_open: Option<String> = None;
                         if !self.graph_solo {
                             let pal = self.palette;
-                            // CPU は情報量が多いため 3 列に分散して縦長を抑える
-                            let cpu_columns = self.perf_sel == PerfSel::Cpu;
-                            ui.columns(if cpu_columns { 3 } else { 2 }, |cols| {
-                                let (l, rest) = cols.split_first_mut().unwrap();
-                                let r = rest.first_mut().unwrap();
-                                l.vertical(|ui| match &self.perf_sel {
-                                    PerfSel::Cpu => {
-                                        Self::detail_row(ui, "利用率", format!("{:.1}%", d.cpu));
-                                        Self::detail_row(
-                                            ui,
-                                            "速度",
-                                            format!("{:.2} GHz", d.cpu_freq_mhz as f64 / 1000.0),
-                                        );
-                                        if let Some(mhz) = d.cpu_base_mhz {
-                                            Self::detail_row(
-                                                ui,
-                                                "基本速度",
-                                                format!("{:.2} GHz", mhz as f64 / 1000.0),
-                                            );
-                                        }
-                                        Self::detail_row(
-                                            ui,
-                                            "温度",
-                                            d.cpu_temp_c
-                                                .map(|t| util::format_temp(t, self.temp_unit))
-                                                .unwrap_or_else(|| "—".to_owned()),
-                                        );
-                                        if let Some(cores) = d.cpu_physical_cores {
-                                            Self::detail_row(ui, "コア数", cores.to_string());
-                                        }
-                                        Self::detail_row(
-                                            ui,
-                                            "論理プロセッサ数",
-                                            d.logical_cores.to_string(),
-                                        );
-                                    }
-                                    PerfSel::Ram => {
-                                        Self::detail_row(ui, "使用中", gb(d.mem_used));
-                                        Self::detail_row(ui, "利用可能", gb(d.mem_available));
-                                        if let Some(factor) = &d.mem_form_factor {
-                                            Self::detail_row(
-                                                ui,
-                                                "フォームファクタ",
-                                                factor.clone(),
-                                            );
-                                        }
-                                        if let (Some(used), Some(total)) =
-                                            (d.mem_slots_used, d.mem_slots_total)
-                                        {
-                                            Self::detail_row(
-                                                ui,
-                                                "スロット",
-                                                format!("{used}/{total}"),
-                                            );
-                                        }
-                                        Self::detail_row(
-                                            ui,
-                                            "コミット済み",
-                                            format!(
-                                                "{} / {}",
-                                                gb(d.commit_used),
-                                                gb(d.commit_limit)
-                                            ),
-                                        );
-                                        Self::detail_row(ui, "キャッシュ済み", gb(d.cached));
-                                        Self::detail_row(ui, "ページ プール", gb(d.kernel_paged));
-                                        Self::detail_row(
-                                            ui,
-                                            "非ページ プール",
-                                            gb(d.kernel_nonpaged),
-                                        );
-                                    }
-                                    PerfSel::Disk(id) => {
-                                        if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
-                                            Self::detail_row(
-                                                ui,
-                                                "アクティブな時間",
-                                                format!("{:.0}%", disk.active_pct),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "平均応答時間",
-                                                format!("{:.1} ミリ秒", disk.response_ms),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "読み取り速度",
-                                                util::fmt_rate(disk.read_bps),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "書き込み速度",
-                                                util::fmt_rate(disk.write_bps),
-                                            );
-                                            if let Some(smart) = &disk.smart {
-                                                use crate::smart::SmartStatus;
-                                                let health_color = match smart.status {
-                                                    SmartStatus::Good => pal.mem,
-                                                    SmartStatus::Caution => pal.warn,
-                                                    SmartStatus::Bad => pal.danger,
-                                                    SmartStatus::Unknown => {
-                                                        ui.visuals().weak_text_color()
-                                                    }
-                                                };
-                                                Self::detail_row_colored(
-                                                    ui,
-                                                    "健康状態",
-                                                    smart.status_text(),
-                                                    health_color,
-                                                );
-                                                if let Some(temp) = smart.temperature_c {
-                                                    let temp_color = if temp >= 70 {
-                                                        pal.danger
-                                                    } else if temp >= 60 {
-                                                        pal.warn
-                                                    } else {
-                                                        pal.cpu
-                                                    };
-                                                    Self::detail_row_colored(
+                            let is_cpu = self.perf_sel == PerfSel::Cpu;
+                            let num_cols = detail_column_count(is_cpu, pane_w);
+                            if is_cpu {
+                                match num_cols {
+                                    3 => {
+                                        ui.scope(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 16.0;
+                                            ui.columns(3, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    Self::render_cpu_details_col1(
                                                         ui,
-                                                        "温度",
-                                                        util::format_temp(
-                                                            temp as f32,
-                                                            self.temp_unit,
-                                                        ),
-                                                        temp_color,
+                                                        d,
+                                                        self.temp_unit,
+                                                        108.0,
                                                     );
-                                                }
-                                                if ui
-                                                    .add(egui::Button::new("SMART 詳細..."))
-                                                    .clicked()
-                                                {
-                                                    smart_open = Some(id.clone());
-                                                }
-                                            }
-                                        }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    Self::render_cpu_details_col2(ui, d, 78.0);
+                                                });
+                                                cols[2].vertical(|ui| {
+                                                    Self::render_cpu_details_col3(ui, d, 82.0);
+                                                });
+                                            });
+                                        });
                                     }
-                                    PerfSel::Gpu(id) => {
-                                        if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
-                                            Self::detail_row(
-                                                ui,
-                                                "使用率",
-                                                format!("{:.1}%", g.usage),
-                                            );
-                                            let gpu_temp =
-                                                d.gpus.iter().position(|x| &x.id == id).and_then(
-                                                    |index| {
-                                                        d.gpu_temps.get(index).copied().flatten()
-                                                    },
-                                                );
-                                            Self::detail_row(
-                                                ui,
-                                                "温度",
-                                                gpu_temp
-                                                    .map(|t| util::format_temp(t, self.temp_unit))
-                                                    .unwrap_or_else(|| "—".to_owned()),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "専用 GPU メモリ",
-                                                format!("{} / {}", gb(g.mem_used), gb(g.mem_total)),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "共有 GPU メモリ",
-                                                format!(
-                                                    "{} / {}",
-                                                    gb(d.gpu_shared),
-                                                    gb(d.mem_total)
-                                                ),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "専用メモリ使用",
-                                                gb(d.gpu_dedicated),
-                                            );
-                                        }
+                                    2 => {
+                                        ui.scope(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 16.0;
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    Self::render_cpu_details_col1(
+                                                        ui,
+                                                        d,
+                                                        self.temp_unit,
+                                                        112.0,
+                                                    );
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    Self::render_cpu_details_col2(ui, d, 84.0);
+                                                    Self::render_cpu_details_col3(ui, d, 84.0);
+                                                });
+                                            });
+                                        });
                                     }
-                                    PerfSel::Npu(id) => {
-                                        let n = d.npus.iter().find(|x| &x.id == id);
-                                        Self::detail_row(
-                                            ui,
-                                            "使用率",
-                                            format!("{:.1}%", n.map(|n| n.usage).unwrap_or(0.0)),
-                                        );
-                                        Self::detail_row(
-                                            ui,
-                                            "専用 NPU メモリ",
-                                            gb(d.npu_dedicated),
-                                        );
-                                        Self::detail_row(ui, "共有 NPU メモリ", gb(d.npu_shared));
-                                        Self::detail_row(
-                                            ui,
-                                            "状態",
-                                            if d.npu_available {
-                                                "計測中"
-                                            } else if d.npu_device_present {
-                                                "搭載済み・使用率取得不可"
-                                            } else {
-                                                "非搭載"
-                                            },
-                                        );
-                                    }
-                                    PerfSel::Net(id) => {
-                                        if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
-                                            Self::detail_row(ui, "アダプター名", a.label.clone());
-                                            Self::detail_row(ui, "説明", a.description.clone());
-                                            let speed = a.link_speed_bps as f64 / 1_000_000.0;
-                                            Self::detail_row(
+                                    _ => {
+                                        ui.vertical(|ui| {
+                                            Self::render_cpu_details_col1(
                                                 ui,
-                                                "帯域幅",
-                                                if speed >= 1000.0 {
-                                                    format!("{:.1} Gbps", speed / 1000.0)
-                                                } else {
-                                                    format!("{speed:.1} Mbps")
-                                                },
+                                                d,
+                                                self.temp_unit,
+                                                124.0,
                                             );
-                                            if a.is_wifi {
-                                                Self::detail_row(
+                                            Self::render_cpu_details_col2(ui, d, 124.0);
+                                            Self::render_cpu_details_col3(ui, d, 124.0);
+                                        });
+                                    }
+                                }
+                            } else {
+                                let is_gpu = matches!(self.perf_sel, PerfSel::Gpu(_));
+                                if num_cols >= 2 {
+                                    let right_label_w = if is_gpu { 165.0 } else { 135.0 };
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 16.0;
+                                        ui.columns(2, |cols| {
+                                            cols[0].vertical(|ui| {
+                                                Self::render_perf_details_left(
                                                     ui,
-                                                    "SSID",
-                                                    if a.ssid.is_empty() {
-                                                        "—".to_owned()
-                                                    } else {
-                                                        a.ssid.clone()
-                                                    },
+                                                    &self.perf_sel,
+                                                    d,
+                                                    self.temp_unit,
+                                                    pal,
+                                                    135.0,
+                                                    &mut smart_open,
                                                 );
-                                                Self::detail_row(
+                                            });
+                                            cols[1].vertical(|ui| {
+                                                Self::render_perf_details_right(
                                                     ui,
-                                                    "規格",
-                                                    a.wifi_standard
-                                                        .clone()
-                                                        .unwrap_or_else(|| "—".to_owned()),
+                                                    &self.perf_sel,
+                                                    d,
+                                                    right_label_w,
                                                 );
-                                                Self::detail_row(
-                                                    ui,
-                                                    "信号強度",
-                                                    match a.signal_dbm {
-                                                        Some(dbm) => format!("約 {dbm} dBm"),
-                                                        None => "—".to_owned(),
-                                                    },
-                                                );
-                                                Self::detail_row(
-                                                    ui,
-                                                    "信号品質",
-                                                    format!("{}%", a.signal_pct),
-                                                );
-                                            } else {
-                                                Self::detail_row(ui, "状態", a.status.clone());
-                                            }
-                                        }
-                                    }
-                                });
-                                r.vertical(|ui| match &self.perf_sel {
-                                    PerfSel::Cpu => {
-                                        if let Some(v) = d.cpu_virtualization {
-                                            Self::detail_row(
-                                                ui,
-                                                "仮想化",
-                                                if v { "有効" } else { "無効" }.to_owned(),
-                                            );
-                                        }
-                                        for (label, bytes) in &d.cpu_caches {
-                                            Self::detail_row(ui, label, util::fmt_bytes(*bytes));
-                                        }
-                                    }
-                                    PerfSel::Ram => {
-                                        Self::detail_row(ui, "合計 (物理)", gb(d.mem_total));
-                                        Self::detail_row(ui, "プロセス数", d.processes.to_string());
-                                    }
-                                    PerfSel::Disk(id) => {
-                                        if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
-                                            Self::detail_row(ui, "容量", gb(disk.total));
-                                            Self::detail_row(
-                                                ui,
-                                                "フォーマット済み",
-                                                gb(disk.total),
-                                            );
-                                            let system = disk.letters.iter().any(|l| l == "C");
-                                            Self::detail_row(
-                                                ui,
-                                                "システム ディスク",
-                                                if system { "はい" } else { "いいえ" },
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "ページ ファイル",
-                                                if system { "はい" } else { "いいえ" },
-                                            );
-                                            Self::detail_row(ui, "種類", disk.type_label.clone());
-                                            Self::detail_row(ui, "空き容量", gb(disk.free));
-                                        }
-                                    }
-                                    PerfSel::Gpu(id) => {
-                                        if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
-                                            Self::detail_row(ui, "モデル", g.model.clone());
-                                            let top = g.engines.first();
-                                            Self::detail_row(
-                                                ui,
-                                                "最も使用された GPU エンジン",
-                                                match top {
-                                                    Some((k, v)) => {
-                                                        format!(
-                                                            "{} ({v:.1}%)",
-                                                            crate::perf::engine_display_name(k)
-                                                        )
-                                                    }
-                                                    None => "—".to_owned(),
-                                                },
-                                            );
-                                        }
-                                    }
-                                    PerfSel::Npu(id) => {
-                                        let has_counter = d
-                                            .npus
-                                            .iter()
-                                            .find(|x| &x.id == id)
-                                            .map(|n| !n.engines.is_empty())
-                                            .unwrap_or(false);
-                                        Self::detail_row(
+                                            });
+                                        });
+                                    });
+                                } else {
+                                    let label_w = if is_gpu { 165.0 } else { 145.0 };
+                                    ui.vertical(|ui| {
+                                        Self::render_perf_details_left(
                                             ui,
-                                            "カウンタ",
-                                            if has_counter {
-                                                "NPU Engine"
-                                            } else if d.npu_device_present {
-                                                "未提供 (デバイスは搭載済み)"
-                                            } else {
-                                                "—"
-                                            },
+                                            &self.perf_sel,
+                                            d,
+                                            self.temp_unit,
+                                            pal,
+                                            label_w,
+                                            &mut smart_open,
                                         );
-                                    }
-                                    PerfSel::Net(id) => {
-                                        if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
-                                            Self::detail_row(
-                                                ui,
-                                                "送信",
-                                                util::fmt_rate(a.sent_bps),
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "受信",
-                                                util::fmt_rate(a.recv_bps),
-                                            );
-                                            Self::detail_row(ui, "状態", a.status.clone());
-                                            Self::detail_row(
-                                                ui,
-                                                "ローカル IPv4",
-                                                if a.ipv4_local.is_empty() {
-                                                    "—".to_owned()
-                                                } else {
-                                                    a.ipv4_local.join(", ")
-                                                },
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "グローバル IPv4",
-                                                if a.ipv4_global.is_empty() {
-                                                    "—".to_owned()
-                                                } else {
-                                                    a.ipv4_global.join(", ")
-                                                },
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "ローカル IPv6",
-                                                if a.ipv6_local.is_empty() {
-                                                    "—".to_owned()
-                                                } else {
-                                                    a.ipv6_local.join(", ")
-                                                },
-                                            );
-                                            Self::detail_row(
-                                                ui,
-                                                "グローバル IPv6",
-                                                if a.ipv6_global.is_empty() {
-                                                    "—".to_owned()
-                                                } else {
-                                                    a.ipv6_global.join(", ")
-                                                },
-                                            );
-                                        }
-                                    }
-                                });
-                                if cpu_columns && rest.len() > 1 {
-                                    rest[1].vertical(|ui| {
-                                        Self::detail_row(ui, "プロセス数", d.processes.to_string());
-                                        Self::detail_row(ui, "スレッド数", d.threads.to_string());
-                                        Self::detail_row(ui, "ハンドル数", d.handles.to_string());
-                                        let s = d.uptime_secs;
-                                        Self::detail_row(
+                                        Self::render_perf_details_right(
                                             ui,
-                                            "稼働時間",
-                                            format!(
-                                                "{}:{:02}:{:02}:{:02}",
-                                                s / 86400,
-                                                s / 3600 % 24,
-                                                s / 60 % 60,
-                                                s % 60
-                                            ),
+                                            &self.perf_sel,
+                                            d,
+                                            label_w,
                                         );
                                     });
                                 }
-                            });
+                            }
                         }
                         if let Some(id) = smart_open {
                             // 開いた瞬間の最新 SMART を取得してから表示する
@@ -3681,7 +3470,7 @@ impl MiniTaskApp {
                     });
             });
         // 実測に基づき予約高さを補正 (数フレームで収まりに収束する)
-        if content_h > 0.0 {
+        if !self.graph_solo && content_h > 0.0 {
             // フレーム上下の余白 24px を含めて判定する
             let diff = content_h + 24.0 - viewport_h;
             if diff > 0.5 {
@@ -3689,6 +3478,383 @@ impl MiniTaskApp {
                     (self.perf_overhead + diff.min(48.0)).min((viewport_h - 80.0).max(80.0));
             } else if diff < -60.0 {
                 self.perf_overhead = (self.perf_overhead - 8.0).max(260.0);
+            }
+        }
+    }
+
+    fn render_cpu_details_col1(ui: &mut egui::Ui, d: &SysLoad, temp_unit: u8, label_w: f32) {
+        Self::detail_row_w(ui, "利用率", format!("{:.1}%", d.cpu), label_w);
+        Self::detail_row_w(
+            ui,
+            "速度",
+            format!("{:.2} GHz", d.cpu_freq_mhz as f64 / 1000.0),
+            label_w,
+        );
+        if let Some(mhz) = d.cpu_base_mhz {
+            Self::detail_row_w(
+                ui,
+                "基本速度",
+                format!("{:.2} GHz", mhz as f64 / 1000.0),
+                label_w,
+            );
+        }
+        Self::detail_row_w(
+            ui,
+            "温度",
+            d.cpu_temp_c
+                .map(|t| util::format_temp(t, temp_unit))
+                .unwrap_or_else(|| "—".to_owned()),
+            label_w,
+        );
+        if let Some(cores) = d.cpu_physical_cores {
+            Self::detail_row_w(ui, "コア数", cores.to_string(), label_w);
+        }
+        Self::detail_row_w(
+            ui,
+            "論理プロセッサ数",
+            d.logical_cores.to_string(),
+            label_w,
+        );
+    }
+
+    fn render_cpu_details_col2(ui: &mut egui::Ui, d: &SysLoad, label_w: f32) {
+        if let Some(v) = d.cpu_virtualization {
+            Self::detail_row_w(ui, "仮想化", if v { "有効" } else { "無効" }, label_w);
+        }
+        for (label, bytes) in &d.cpu_caches {
+            Self::detail_row_w(ui, label, util::fmt_bytes(*bytes), label_w);
+        }
+    }
+
+    fn render_cpu_details_col3(ui: &mut egui::Ui, d: &SysLoad, label_w: f32) {
+        Self::detail_row_w(ui, "プロセス数", d.processes.to_string(), label_w);
+        Self::detail_row_w(ui, "スレッド数", d.threads.to_string(), label_w);
+        Self::detail_row_w(ui, "ハンドル数", d.handles.to_string(), label_w);
+        let s = d.uptime_secs;
+        Self::detail_row_w(
+            ui,
+            "稼働時間",
+            format!(
+                "{}:{:02}:{:02}:{:02}",
+                s / 86400,
+                s / 3600 % 24,
+                s / 60 % 60,
+                s % 60
+            ),
+            label_w,
+        );
+    }
+
+    fn render_perf_details_left(
+        ui: &mut egui::Ui,
+        sel: &PerfSel,
+        d: &SysLoad,
+        temp_unit: u8,
+        pal: Palette,
+        label_w: f32,
+        smart_open: &mut Option<String>,
+    ) {
+        let gb = util::fmt_bytes;
+        match sel {
+            PerfSel::Cpu => {}
+            PerfSel::Ram => {
+                Self::detail_row_w(ui, "使用中", gb(d.mem_used), label_w);
+                Self::detail_row_w(ui, "利用可能", gb(d.mem_available), label_w);
+                if let Some(factor) = &d.mem_form_factor {
+                    Self::detail_row_w(ui, "フォームファクタ", factor.clone(), label_w);
+                }
+                if let (Some(used), Some(total)) = (d.mem_slots_used, d.mem_slots_total) {
+                    Self::detail_row_w(ui, "スロット", format!("{used}/{total}"), label_w);
+                }
+                Self::detail_row_w(
+                    ui,
+                    "コミット済み",
+                    format!("{} / {}", gb(d.commit_used), gb(d.commit_limit)),
+                    label_w,
+                );
+                Self::detail_row_w(ui, "キャッシュ済み", gb(d.cached), label_w);
+                Self::detail_row_w(ui, "ページ プール", gb(d.kernel_paged), label_w);
+                Self::detail_row_w(ui, "非ページ プール", gb(d.kernel_nonpaged), label_w);
+            }
+            PerfSel::Disk(id) => {
+                if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
+                    Self::detail_row_w(
+                        ui,
+                        "アクティブな時間",
+                        format!("{:.0}%", disk.active_pct),
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "平均応答時間",
+                        format!("{:.1} ミリ秒", disk.response_ms),
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "読み取り速度",
+                        util::fmt_rate(disk.read_bps),
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "書き込み速度",
+                        util::fmt_rate(disk.write_bps),
+                        label_w,
+                    );
+                    if let Some(smart) = &disk.smart {
+                        use crate::smart::SmartStatus;
+                        let health_color = match smart.status {
+                            SmartStatus::Good => pal.mem,
+                            SmartStatus::Caution => pal.warn,
+                            SmartStatus::Bad => pal.danger,
+                            SmartStatus::Unknown => ui.visuals().weak_text_color(),
+                        };
+                        Self::detail_row_colored_w(
+                            ui,
+                            "健康状態",
+                            smart.status_text(),
+                            health_color,
+                            label_w,
+                        );
+                        if let Some(temp) = smart.temperature_c {
+                            let temp_color = if temp >= 70 {
+                                pal.danger
+                            } else if temp >= 60 {
+                                pal.warn
+                            } else {
+                                pal.cpu
+                            };
+                            Self::detail_row_colored_w(
+                                ui,
+                                "温度",
+                                util::format_temp(temp as f32, temp_unit),
+                                temp_color,
+                                label_w,
+                            );
+                        }
+                        if ui.add(egui::Button::new("SMART 詳細...")).clicked() {
+                            *smart_open = Some(id.clone());
+                        }
+                    }
+                }
+            }
+            PerfSel::Gpu(id) => {
+                if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
+                    Self::detail_row_w(ui, "使用率", format!("{:.1}%", g.usage), label_w);
+                    let gpu_temp = d
+                        .gpus
+                        .iter()
+                        .position(|x| &x.id == id)
+                        .and_then(|index| d.gpu_temps.get(index).copied().flatten());
+                    Self::detail_row_w(
+                        ui,
+                        "温度",
+                        gpu_temp
+                            .map(|t| util::format_temp(t, temp_unit))
+                            .unwrap_or_else(|| "—".to_owned()),
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "専用 GPU メモリ",
+                        format!("{} / {}", gb(g.mem_used), gb(g.mem_total)),
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "共有 GPU メモリ",
+                        format!("{} / {}", gb(d.gpu_shared), gb(d.mem_total)),
+                        label_w,
+                    );
+                    Self::detail_row_w(ui, "専用メモリ使用", gb(d.gpu_dedicated), label_w);
+                }
+            }
+            PerfSel::Npu(id) => {
+                let n = d.npus.iter().find(|x| &x.id == id);
+                Self::detail_row_w(
+                    ui,
+                    "使用率",
+                    format!("{:.1}%", n.map(|n| n.usage).unwrap_or(0.0)),
+                    label_w,
+                );
+                Self::detail_row_w(ui, "専用 NPU メモリ", gb(d.npu_dedicated), label_w);
+                Self::detail_row_w(ui, "共有 NPU メモリ", gb(d.npu_shared), label_w);
+                Self::detail_row_w(
+                    ui,
+                    "状態",
+                    if d.npu_available {
+                        "計測中"
+                    } else if d.npu_device_present {
+                        "搭載済み・使用率取得不可"
+                    } else {
+                        "非搭載"
+                    },
+                    label_w,
+                );
+            }
+            PerfSel::Net(id) => {
+                if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
+                    Self::detail_row_w(ui, "アダプター名", a.label.clone(), label_w);
+                    Self::detail_row_w(ui, "説明", a.description.clone(), label_w);
+                    let speed = a.link_speed_bps as f64 / 1_000_000.0;
+                    Self::detail_row_w(
+                        ui,
+                        "帯域幅",
+                        if speed >= 1000.0 {
+                            format!("{:.1} Gbps", speed / 1000.0)
+                        } else {
+                            format!("{speed:.1} Mbps")
+                        },
+                        label_w,
+                    );
+                    if a.is_wifi {
+                        Self::detail_row_w(
+                            ui,
+                            "SSID",
+                            if a.ssid.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                a.ssid.clone()
+                            },
+                            label_w,
+                        );
+                        Self::detail_row_w(
+                            ui,
+                            "規格",
+                            a.wifi_standard.clone().unwrap_or_else(|| "—".to_owned()),
+                            label_w,
+                        );
+                        Self::detail_row_w(
+                            ui,
+                            "信号強度",
+                            match a.signal_dbm {
+                                Some(dbm) => format!("約 {dbm} dBm"),
+                                None => "—".to_owned(),
+                            },
+                            label_w,
+                        );
+                        Self::detail_row_w(ui, "信号品質", format!("{}%", a.signal_pct), label_w);
+                    } else {
+                        Self::detail_row_w(ui, "状態", a.status.clone(), label_w);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_perf_details_right(ui: &mut egui::Ui, sel: &PerfSel, d: &SysLoad, label_w: f32) {
+        let gb = util::fmt_bytes;
+        match sel {
+            PerfSel::Cpu => {}
+            PerfSel::Ram => {
+                Self::detail_row_w(ui, "合計 (物理)", gb(d.mem_total), label_w);
+                Self::detail_row_w(ui, "プロセス数", d.processes.to_string(), label_w);
+            }
+            PerfSel::Disk(id) => {
+                if let Some(disk) = d.disks.iter().find(|x| &x.id == id) {
+                    Self::detail_row_w(ui, "容量", gb(disk.total), label_w);
+                    Self::detail_row_w(ui, "フォーマット済み", gb(disk.total), label_w);
+                    let system = disk.letters.iter().any(|l| l == "C");
+                    Self::detail_row_w(
+                        ui,
+                        "システム ディスク",
+                        if system { "はい" } else { "いいえ" },
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "ページ ファイル",
+                        if system { "はい" } else { "いいえ" },
+                        label_w,
+                    );
+                    Self::detail_row_w(ui, "種類", disk.type_label.clone(), label_w);
+                    Self::detail_row_w(ui, "空き容量", gb(disk.free), label_w);
+                }
+            }
+            PerfSel::Gpu(id) => {
+                if let Some(g) = d.gpus.iter().find(|x| &x.id == id) {
+                    Self::detail_row_w(ui, "モデル", g.model.clone(), label_w);
+                    let top = g.engines.first();
+                    Self::detail_row_w(
+                        ui,
+                        "最も使用された GPU エンジン",
+                        match top {
+                            Some((k, v)) => {
+                                format!("{} ({v:.1}%)", crate::perf::engine_display_name(k))
+                            }
+                            None => "—".to_owned(),
+                        },
+                        label_w,
+                    );
+                }
+            }
+            PerfSel::Npu(id) => {
+                let has_counter = d
+                    .npus
+                    .iter()
+                    .find(|x| &x.id == id)
+                    .map(|n| !n.engines.is_empty())
+                    .unwrap_or(false);
+                Self::detail_row_w(
+                    ui,
+                    "カウンタ",
+                    if has_counter {
+                        "NPU Engine"
+                    } else if d.npu_device_present {
+                        "未提供 (デバイスは搭載済み)"
+                    } else {
+                        "—"
+                    },
+                    label_w,
+                );
+            }
+            PerfSel::Net(id) => {
+                if let Some(a) = d.adapters.iter().find(|x| &x.id == id) {
+                    Self::detail_row_w(ui, "送信", util::fmt_rate(a.sent_bps), label_w);
+                    Self::detail_row_w(ui, "受信", util::fmt_rate(a.recv_bps), label_w);
+                    Self::detail_row_w(ui, "状態", a.status.clone(), label_w);
+                    Self::detail_row_w(
+                        ui,
+                        "ローカル IPv4",
+                        if a.ipv4_local.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            a.ipv4_local.join(", ")
+                        },
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "グローバル IPv4",
+                        if a.ipv4_global.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            a.ipv4_global.join(", ")
+                        },
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "ローカル IPv6",
+                        if a.ipv6_local.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            a.ipv6_local.join(", ")
+                        },
+                        label_w,
+                    );
+                    Self::detail_row_w(
+                        ui,
+                        "グローバル IPv6",
+                        if a.ipv6_global.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            a.ipv6_global.join(", ")
+                        },
+                        label_w,
+                    );
+                }
             }
         }
     }
@@ -5238,6 +5404,52 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, on_color: Color32) -> egui::R
     response
 }
 
+/// 論理プロセッサ数と利用可能幅から (rows, cols) を決める。
+/// 各セルで「CPU 15」と「100%」が重ならない最小幅を確保しつつ、
+/// 広い画面では従来の 1〜2 行レイアウトを維持する。
+fn per_core_grid_dims(cores: usize, avail_width: f32) -> (usize, usize) {
+    const CELL_GAP: f32 = 6.0;
+    const MIN_CELL_W: f32 = 86.0;
+    let n = cores.max(1);
+    let max_cols = ((avail_width.max(MIN_CELL_W) + CELL_GAP) / (MIN_CELL_W + CELL_GAP))
+        .floor()
+        .max(1.0) as usize;
+    let min_rows = if n <= 4 { 1 } else { 2 };
+    let rows = min_rows.max(n.div_ceil(max_cols));
+    let cols = n.div_ceil(rows);
+    (rows, cols)
+}
+
+/// 詳細表示の利用可能幅に応じて列数を決める。
+/// CPU は 3 グループ (最大 3 列)、その他は 2 グループ (最大 2 列)。
+fn detail_column_count(is_cpu: bool, avail_width: f32) -> usize {
+    if is_cpu {
+        if avail_width >= 660.0 {
+            3
+        } else if avail_width >= 450.0 {
+            2
+        } else {
+            1
+        }
+    } else if avail_width >= 560.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// 詳細行の (ラベル幅, 余白, 値幅) を列幅から計算する。
+/// 合計が col_w を超えないようにし、ラベル幅を上限 45% に抑えて
+/// 隣接列への侵食や値の極端な折り返しを防ぐ。
+fn detail_row_widths(col_w: f32, preferred_label_w: f32) -> (f32, f32, f32) {
+    let w = col_w.max(120.0);
+    let gap = 10.0_f32;
+    let max_label_w = ((w - gap) * 0.45).max(48.0);
+    let label_w = preferred_label_w.min(max_label_w);
+    let value_w = (w - label_w - gap).max(48.0);
+    (label_w, gap, value_w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5256,6 +5468,552 @@ mod tests {
         // 上側の QUIET ZONE (4 モジュール × scale) はすべて白。
         for pixel in image.pixels.iter().take(width * 16) {
             assert_eq!(*pixel, egui::Color32::WHITE);
+        }
+    }
+
+    #[test]
+    fn detail_column_count_adapts_to_pane_width() {
+        // 縦長・最小幅ウィンドウ (右ペイン ~420px) では 1 列
+        assert_eq!(detail_column_count(true, 420.0), 1);
+        assert_eq!(detail_column_count(false, 420.0), 1);
+        // 中間幅では CPU 2 列、その他は 560px 以上で 2 列
+        assert_eq!(detail_column_count(true, 500.0), 2);
+        assert_eq!(detail_column_count(false, 500.0), 1);
+        assert_eq!(detail_column_count(false, 600.0), 2);
+        // 標準〜横長ウィンドウ (1020px 窓で右ペイン ~680px) では CPU 3 列
+        assert_eq!(detail_column_count(true, 680.0), 3);
+        assert_eq!(detail_column_count(false, 680.0), 2);
+    }
+
+    #[test]
+    fn detail_row_widths_never_overflow_column() {
+        for col_w in [140.0_f32, 210.0, 320.0, 424.0, 680.0] {
+            for pref in [78.0_f32, 110.0, 165.0] {
+                let (lw, gap, vw) = detail_row_widths(col_w, pref);
+                assert!(
+                    (lw + gap + vw - col_w).abs() < 0.01,
+                    "col_w={col_w}, pref={pref}: {lw}+{gap}+{vw} != {col_w}"
+                );
+                assert!(vw >= col_w * 0.45, "value width too narrow: {vw} / {col_w}");
+            }
+        }
+    }
+
+    #[test]
+    fn per_core_grid_dims_wraps_on_narrow_width_and_preserves_wide() {
+        // 16 コア・狭い右ペイン (~424px): 4x4 でセル幅 ~101px
+        assert_eq!(per_core_grid_dims(16, 424.0), (4, 4));
+        // 16 コア・広い右ペイン (~1000px): 従来の 2x8 を維持
+        assert_eq!(per_core_grid_dims(16, 1000.0), (2, 8));
+        // 4 コア・狭い右ペイン: 1x4
+        assert_eq!(per_core_grid_dims(4, 424.0), (1, 4));
+        // 常に rows * cols >= cores かつ 各セル幅 >= 86px (avail_width >= 86 のとき)
+        for cores in [1, 2, 4, 8, 12, 16, 24, 32] {
+            for w in [240.0_f32, 424.0, 684.0, 1000.0] {
+                let (r, c) = per_core_grid_dims(cores, w);
+                assert!(r * c >= cores);
+                let cell_w = (w - (c as f32 - 1.0) * 6.0) / c as f32;
+                assert!(
+                    cell_w >= 85.9,
+                    "cores={cores} w={w} -> ({r}x{c}) cell_w={cell_w}"
+                );
+            }
+        }
+    }
+
+    fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let text = t.galley.job.text.clone();
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    out.push((text, rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn sample_load_for_layout_test() -> SysLoad {
+        SysLoad {
+            cpu: 7.9,
+            cpu_brand: "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz".to_owned(),
+            cpu_freq_mhz: 2900,
+            cpu_base_mhz: Some(2900),
+            cpu_temp_c: Some(30.0),
+            cpu_physical_cores: Some(8),
+            logical_cores: 16,
+            cpu_virtualization: Some(true),
+            cpu_caches: vec![
+                ("L1 データ".to_owned(), 256 * 1024),
+                ("L1 命令".to_owned(), 256 * 1024),
+                ("L2".to_owned(), 2 * 1024 * 1024),
+                ("L3".to_owned(), 16 * 1024 * 1024),
+            ],
+            processes: 339,
+            threads: 4521,
+            handles: 123_456,
+            uptime_secs: 90_061,
+            mem_used: 43_720_000_000,
+            mem_total: 63_790_000_000,
+            mem_available: 20_070_000_000,
+            commit_used: 51_230_000_000,
+            commit_limit: 73_790_000_000,
+            cached: 18_450_000_000,
+            kernel_paged: 1_230_000_000,
+            kernel_nonpaged: 512_000_000,
+            mem_form_factor: Some("DIMM".to_owned()),
+            mem_slots_used: Some(2),
+            mem_slots_total: Some(4),
+            core_usage: vec![2.0; 16],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn egui_cpu_details_have_no_overlap_or_overflow_in_portrait_and_landscape() {
+        let load = sample_load_for_layout_test();
+        let pal = Palette::dark_default();
+        for (win_w, win_h) in [
+            (760.0_f32, 960.0),
+            (760.0, 440.0),
+            (860.0, 900.0),
+            (1020.0, 660.0),
+        ] {
+            let ctx = egui::Context::default();
+            util::setup_fonts(&ctx, "");
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(win_w, win_h),
+                )),
+                ..Default::default()
+            };
+            let mut last_shapes = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(raw.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        // リモート接続中の上部バー (折り返し)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("表示先:");
+                            let combo_w =
+                                220.0_f32.min((ui.available_width() - 60.0).max(120.0));
+                            egui::ComboBox::from_id_salt("perf_source_test")
+                                .width(combo_w)
+                                .selected_text("KenWin")
+                                .show_ui(ui, |_| {});
+                            ui.label("|");
+                            ui.label("● DESKTOP-OUQSUCH — 接続中 (38 ms)");
+                            ui.label("最終受信 1.0 秒前");
+                            ui.label("相手 v0.3.24 / 遅延 38 ms");
+                            let _ = ui.button("再接続");
+                        });
+                        ui.separator();
+
+                        let nav_w = (ui.available_width() * 0.36).clamp(200.0, 280.0);
+                        egui::Panel::left("perf_nav_test")
+                            .exact_size(nav_w)
+                            .resizable(false)
+                            .show(ui, |ui| {
+                                ui.label("CPU");
+                            });
+
+                        let viewport_w = ui.available_width().clamp(0.0, 4000.0);
+                        egui::Frame::default()
+                            .inner_margin(egui::Margin {
+                                left: 16,
+                                right: 16,
+                                top: 12,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| {
+                                let inner_max_w = (viewport_w - 32.0).max(120.0);
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let pane_w = ui
+                                            .available_width()
+                                            .min(inner_max_w)
+                                            .clamp(60.0, 4000.0);
+                                        ui.set_max_width(pane_w);
+
+                                        // ヘッダー (左タイトル+サブタイトル、右に大きな現在値)
+                                        let val_galley = ui.painter().layout_no_wrap(
+                                            "8%".to_owned(),
+                                            egui::FontId::monospace(32.0),
+                                            pal.cpu,
+                                        );
+                                        let right_w =
+                                            (val_galley.size().x + 14.0).min(pane_w * 0.45);
+                                        let left_w = (pane_w - right_w - 8.0).max(80.0);
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(left_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| {
+                                                    ui.set_max_width(left_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new("CPU")
+                                                                .size(22.0)
+                                                                .strong()
+                                                                .color(pal.cpu),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&load.cpu_brand)
+                                                                .size(12.0),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(right_w, 0.0),
+                                                egui::Layout::right_to_left(egui::Align::TOP),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new("8%")
+                                                            .size(32.0)
+                                                            .strong()
+                                                            .monospace()
+                                                            .color(pal.cpu),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(10.0);
+
+                                        // 論理プロセッサ 16 コア グリッド
+                                        const CELL_GAP: f32 = 6.0;
+                                        let (rows, cols) = per_core_grid_dims(16, pane_w);
+                                        let ch = 48.0_f32;
+                                        for row in 0..rows {
+                                            let (row_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(pane_w, ch),
+                                                egui::Sense::hover(),
+                                            );
+                                            let cw = ((pane_w - (cols as f32 - 1.0) * CELL_GAP)
+                                                / cols as f32)
+                                                .max(24.0);
+                                            let text_pad = if cw < 96.0 { 5.0 } else { 8.0 };
+                                            for col in 0..cols {
+                                                let idx = row * cols + col;
+                                                if idx >= 16 {
+                                                    break;
+                                                }
+                                                let left =
+                                                    row_rect.left() + col as f32 * (cw + CELL_GAP);
+                                                let rect = egui::Rect::from_min_size(
+                                                    egui::pos2(left, row_rect.top()),
+                                                    Vec2::new(cw, ch),
+                                                );
+                                                let painter = ui.painter();
+                                                painter.text(
+                                                    rect.left_top() + egui::vec2(text_pad, 4.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    format!("CPU {idx}"),
+                                                    egui::FontId::proportional(11.0),
+                                                    ui.visuals().weak_text_color(),
+                                                );
+                                                painter.text(
+                                                    egui::pos2(
+                                                        rect.right() - text_pad,
+                                                        rect.top() + 4.0,
+                                                    ),
+                                                    egui::Align2::RIGHT_TOP,
+                                                    "10%",
+                                                    egui::FontId::proportional(11.0),
+                                                    pal.cpu,
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.separator();
+
+                                        // CPU 詳細レンダリング (本番と同一ロジック)
+                                        let num_cols = detail_column_count(true, pane_w);
+                                        match num_cols {
+                                            3 => {
+                                                ui.scope(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 16.0;
+                                                    ui.columns(3, |cols| {
+                                                        cols[0].vertical(|ui| {
+                                                            MiniTaskApp::render_cpu_details_col1(
+                                                                ui, &load, 0, 108.0,
+                                                            );
+                                                        });
+                                                        cols[1].vertical(|ui| {
+                                                            MiniTaskApp::render_cpu_details_col2(
+                                                                ui, &load, 78.0,
+                                                            );
+                                                        });
+                                                        cols[2].vertical(|ui| {
+                                                            MiniTaskApp::render_cpu_details_col3(
+                                                                ui, &load, 82.0,
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                            }
+                                            2 => {
+                                                ui.scope(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 16.0;
+                                                    ui.columns(2, |cols| {
+                                                        cols[0].vertical(|ui| {
+                                                            MiniTaskApp::render_cpu_details_col1(
+                                                                ui, &load, 0, 112.0,
+                                                            );
+                                                        });
+                                                        cols[1].vertical(|ui| {
+                                                            MiniTaskApp::render_cpu_details_col2(
+                                                                ui, &load, 84.0,
+                                                            );
+                                                            MiniTaskApp::render_cpu_details_col3(
+                                                                ui, &load, 84.0,
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                            }
+                                            _ => {
+                                                ui.vertical(|ui| {
+                                                    MiniTaskApp::render_cpu_details_col1(
+                                                        ui, &load, 0, 124.0,
+                                                    );
+                                                    MiniTaskApp::render_cpu_details_col2(
+                                                        ui, &load, 124.0,
+                                                    );
+                                                    MiniTaskApp::render_cpu_details_col3(
+                                                        ui, &load, 124.0,
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    });
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                last_shapes = out.shapes;
+            }
+            let texts = collect_text_rects(&last_shapes);
+            // 1. すべてのテキストがウィンドウ右端内に収まっていること
+            for (txt, rect) in &texts {
+                assert!(
+                    rect.right() <= win_w + 1.0,
+                    "win={win_w}x{win_h}: text '{txt}' overflowed right edge: rect={rect:?}"
+                );
+            }
+            // 2. 右端の大きな現在値 ("8%") と全 16 コアラベルが描画されていること
+            assert!(
+                texts.iter().any(|(t, _)| t == "8%"),
+                "win={win_w}x{win_h}: missing right-aligned '8%'"
+            );
+            for idx in 0..16 {
+                let name = format!("CPU {idx}");
+                assert!(
+                    texts.iter().any(|(t, _)| t == &name),
+                    "win={win_w}x{win_h}: missing core '{name}'"
+                );
+            }
+            // 3. 詳細値 ("7.9%", "2.90 GHz", 十分な高さがあれば "1:01:01:01" も) が
+            //    縦に 1 文字折り返しされていないこと
+            let mut expected_vals = vec!["7.9%", "2.90 GHz"];
+            if win_h >= 660.0 {
+                expected_vals.push("1:01:01:01");
+            }
+            for expected in expected_vals {
+                let (_, rect) = texts
+                    .iter()
+                    .find(|(t, _)| t == expected)
+                    .unwrap_or_else(|| panic!("win={win_w}x{win_h}: missing '{expected}'"));
+                assert!(
+                    rect.height() < 32.0,
+                    "win={win_w}x{win_h}: '{expected}' wrapped vertically: rect={rect:?}"
+                );
+            }
+            // 4. 右ペイン内のテキスト同士が重ならないこと (ヘッダー・全コア・全詳細行)
+            let right_texts: Vec<&(String, egui::Rect)> = texts
+                .iter()
+                .filter(|(_, r)| r.left() > 260.0 && r.top() > 50.0)
+                .collect();
+            for i in 0..right_texts.len() {
+                for j in (i + 1)..right_texts.len() {
+                    let (t1, r1) = right_texts[i];
+                    let (t2, r2) = right_texts[j];
+                    let overlap = r1.shrink(0.5).intersects(r2.shrink(0.5));
+                    assert!(
+                        !overlap,
+                        "win={win_w}x{win_h}: overlap between '{t1}' ({r1:?}) and '{t2}' ({r2:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn egui_non_cpu_details_have_no_overlap_or_overflow() {
+        let mut load = sample_load_for_layout_test();
+        load.gpus.push(crate::process::GpuInfo {
+            id: "gpu0".to_owned(),
+            label: "GPU 0".to_owned(),
+            model: "NVIDIA GeForce RTX 4070 Ti SUPER".to_owned(),
+            usage: 24.5,
+            mem_used: 3_200_000_000,
+            mem_total: 16_000_000_000,
+            engines: vec![("3d".to_owned(), 24.5)],
+        });
+        load.adapters.push(crate::netadapter::AdapterSample {
+            id: "net0".to_owned(),
+            label: "Wi-Fi".to_owned(),
+            description: "Intel(R) Wi-Fi 6 AX201 160MHz".to_owned(),
+            is_wifi: true,
+            status: "接続済み".to_owned(),
+            link_speed_bps: 1_200_000_000,
+            recv_bps: 256_000,
+            sent_bps: 64_000,
+            ssid: "Office-5G".to_owned(),
+            wifi_standard: Some("Wi-Fi 6 (802.11ax)".to_owned()),
+            signal_pct: 92,
+            signal_dbm: Some(-48),
+            ipv4: vec!["192.168.1.42".to_owned()],
+            ipv6: vec!["fe80::1234:5678:9abc:def0".to_owned()],
+            ipv4_local: vec!["192.168.1.42".to_owned()],
+            ipv4_global: vec![],
+            ipv6_local: vec!["fe80::1234:5678:9abc:def0".to_owned()],
+            ipv6_global: vec!["2001:db8:85a3::8a2e:370:7334".to_owned()],
+        });
+        let pal = Palette::dark_default();
+        let sels = [
+            PerfSel::Ram,
+            PerfSel::Gpu("gpu0".to_owned()),
+            PerfSel::Net("net0".to_owned()),
+        ];
+        for sel in &sels {
+            for (win_w, win_h) in [(760.0_f32, 960.0), (1020.0, 660.0)] {
+                let ctx = egui::Context::default();
+                util::setup_fonts(&ctx, "");
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(win_w, win_h),
+                    )),
+                    ..Default::default()
+                };
+                let mut last_shapes = Vec::new();
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(raw.clone(), |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let nav_w = (ui.available_width() * 0.36).clamp(200.0, 280.0);
+                            egui::Panel::left("perf_nav_noncpu")
+                                .exact_size(nav_w)
+                                .resizable(false)
+                                .show(ui, |ui| {
+                                    ui.label("Nav");
+                                });
+                            let viewport_w = ui.available_width().clamp(0.0, 4000.0);
+                            egui::Frame::default()
+                                .inner_margin(egui::Margin {
+                                    left: 16,
+                                    right: 16,
+                                    top: 12,
+                                    bottom: 12,
+                                })
+                                .show(ui, |ui| {
+                                    let inner_max_w = (viewport_w - 32.0).max(120.0);
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let pane_w = ui
+                                                .available_width()
+                                                .min(inner_max_w)
+                                                .clamp(60.0, 4000.0);
+                                            ui.set_max_width(pane_w);
+                                            let is_gpu = matches!(sel, PerfSel::Gpu(_));
+                                            let mut smart_open = None;
+                                            if detail_column_count(false, pane_w) >= 2 {
+                                                let right_lw = if is_gpu { 165.0 } else { 135.0 };
+                                                ui.scope(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 16.0;
+                                                    ui.columns(2, |cols| {
+                                                        cols[0].vertical(|ui| {
+                                                            MiniTaskApp::render_perf_details_left(
+                                                                ui,
+                                                                sel,
+                                                                &load,
+                                                                0,
+                                                                pal,
+                                                                135.0,
+                                                                &mut smart_open,
+                                                            );
+                                                        });
+                                                        cols[1].vertical(|ui| {
+                                                            MiniTaskApp::render_perf_details_right(
+                                                                ui, sel, &load, right_lw,
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                            } else {
+                                                let lw = if is_gpu { 165.0 } else { 145.0 };
+                                                ui.vertical(|ui| {
+                                                    MiniTaskApp::render_perf_details_left(
+                                                        ui,
+                                                        sel,
+                                                        &load,
+                                                        0,
+                                                        pal,
+                                                        lw,
+                                                        &mut smart_open,
+                                                    );
+                                                    MiniTaskApp::render_perf_details_right(
+                                                        ui, sel, &load, lw,
+                                                    );
+                                                });
+                                            }
+                                        });
+                                });
+                        });
+                    });
+                    out.textures_delta.clear();
+                    last_shapes = out.shapes;
+                }
+                let texts = collect_text_rects(&last_shapes);
+                for (txt, rect) in &texts {
+                    assert!(
+                        rect.right() <= win_w + 1.0,
+                        "win={win_w}x{win_h}: text '{txt}' overflowed right edge: rect={rect:?}"
+                    );
+                }
+                let right_texts: Vec<&(String, egui::Rect)> =
+                    texts.iter().filter(|(_, r)| r.left() > 260.0).collect();
+                for i in 0..right_texts.len() {
+                    for j in (i + 1)..right_texts.len() {
+                        let (t1, r1) = right_texts[i];
+                        let (t2, r2) = right_texts[j];
+                        let overlap = r1.shrink(0.5).intersects(r2.shrink(0.5));
+                        assert!(
+                            !overlap,
+                            "win={win_w}x{win_h}: overlap between '{t1}' ({r1:?}) and '{t2}' ({r2:?})"
+                        );
+                    }
+                }
+            }
         }
     }
 }
